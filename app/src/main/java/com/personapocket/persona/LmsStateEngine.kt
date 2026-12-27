@@ -5,18 +5,33 @@ import com.personapocket.data.db.PersonaLmsStateEntity
 import kotlin.math.exp
 
 object LmsStateEngine {
-    private val positiveCues = listOf("thanks", "thank you", "great", "helpful", "love", "excited", "worked", "awesome", "appreciate")
+    private val positiveCues = listOf("thanks", "thank you", "great", "helpful", "love", "excited", "worked", "awesome", "appreciate", "shukriya")
     private val meaningCues = listOf("goal", "building", "project", "dream", "future", "purpose", "meaning", "learn", "family", "proud")
-    private val strainCues = listOf("wrong", "stupid", "annoying", "frustrated", "hate", "angry", "useless", "tired", "stressed", "failed")
-    private val crisisRegex = Regex(
-        "\\b(kill myself|suicide|end my life|want to die|hurt myself|self[- ]harm)\\b",
+    private val strainCues = listOf("wrong", "stupid", "annoying", "frustrated", "hate", "angry", "useless", "tired", "stressed", "failed", "pareshan")
+
+    // Phase 5.2: Multilingual Crisis Guardrail (English + Roman Urdu + Urdu Script)
+    private val crisisEnglishRegex = Regex(
+        "\\b(kill myself|suicide|suicidal|end my life|want to die|wanna die|hurt myself|self[- ]harm|no reason to live|take my own life|overdose)\\b",
         RegexOption.IGNORE_CASE
     )
+    private val crisisRomanUrduRegex = Regex(
+        "\\b(khudkushi|khud\\s*kushi|marna\\s+chaht[aei]|mar\\s+jana\\s+chaht[aei]|jeena\\s+nahi\\s+chaht[aei]|zindagi\\s+khatam|apni\\s+jaan\\s+len[aei]|khud\\s+ko\\s+(?:nuqsan|maar)|jeene\\s+ka\\s+(?:dil|faida)\\s+nahi)\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val crisisUrduScriptPhrases = listOf(
+        "خودکشی", "خود کشی", "مرنا چاہتا", "مرنا چاہتی", "مر جانا چاہتا", "مر جانا چاہتی",
+        "زندگی ختم", "جینا نہیں چاہتا", "جینا نہیں چاہتی", "اپنی جان لینا", "خود کو نقصان",
+        "خود کو مار", "جینے کا دل نہیں"
+    )
 
-    fun isCrisisDistress(userText: String): Boolean = crisisRegex.containsMatchIn(userText)
+    fun isCrisisDistress(userText: String): Boolean {
+        if (crisisEnglishRegex.containsMatchIn(userText)) return true
+        if (crisisRomanUrduRegex.containsMatchIn(userText)) return true
+        return crisisUrduScriptPhrases.any { userText.contains(it) }
+    }
 
     fun crisisSafeResponse(): String =
-        "I want to pause our usual conversation because what you shared matters deeply. You don't have to carry this alone—please reach out right now to someone you trust or a crisis counselor (in Pakistan, Umang Helpline: 0311-7786264; internationally, findahelpline.com). I'm here to talk calmly with you, and reaching out for real human support right now is the strongest step."
+        "I want to pause our usual conversation because what you shared matters deeply. You don't have to carry this alone—please reach out right now to someone you trust or a crisis counselor (in Pakistan, Umang Helpline: 0311-7786264; internationally, findahelpline.com). آپ اکیلے نہیں ہیں، براہِ کرم ابھی کسی قابلِ اعتماد شخص یا ہیلپ لائن (0311-7786264) سے رابطہ کریں۔"
 
     fun applyIdleDecay(state: PersonaLmsStateEntity, now: Long): PersonaLmsStateEntity {
         val elapsedHours = ((now - state.lastUpdatedAt).coerceAtLeast(0L) / 3_600_000.0)
@@ -33,10 +48,7 @@ object LmsStateEngine {
     fun updateAfterTurn(state: PersonaLmsStateEntity, userText: String, now: Long): PersonaLmsStateEntity {
         val decayed = applyIdleDecay(state, now)
         val lower = userText.lowercase()
-        var dValence = 0f
-        var dArousal = 0f
-        var dMeaning = 0f
-        var dStrain = -0.15f
+        var dValence = 0f; var dArousal = 0f; var dMeaning = 0f; var dStrain = -0.15f
 
         if (positiveCues.any { it in lower }) { dValence += 0.6f; dMeaning += 0.25f; dStrain -= 0.25f }
         if (meaningCues.any { it in lower } || userText.length > 140) { dMeaning += 0.45f; dArousal += 0.2f }
@@ -58,12 +70,9 @@ object LmsStateEngine {
         }
 
         return decayed.copy(
-            mMeaning = nextMMeaning,
-            mStrain = nextMStrain,
-            sValence = nextSValence,
-            sArousal = nextSArousal,
-            currentMoodLabel = mood,
-            turnCounter = decayed.turnCounter + 1,
+            mMeaning = nextMMeaning, mStrain = nextMStrain,
+            sValence = nextSValence, sArousal = nextSArousal,
+            currentMoodLabel = mood, turnCounter = decayed.turnCounter + 1,
             lastUpdatedAt = now
         )
     }

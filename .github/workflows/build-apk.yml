@@ -23,10 +23,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: 3. Clone llama.cpp native source
+      - name: 3. Clone pinned llama.cpp release tag (b13517)
         run: |
           if [ ! -f app/src/main/cpp/llama.cpp/CMakeLists.txt ]; then
-            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+            git clone --depth 1 --branch b13517 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
           fi
 
       - name: 4. Install Android SDK 35, NDK 27.2.12479018 & CMake 3.22.1
@@ -48,7 +48,7 @@ jobs:
 
       - name: 7. Build arm64-v8a Debug APK (auto-incremented versionCode)
         run: |
-          VC=$((10 + ${{ github.run_number }}))
+          VC=$((20 + ${{ github.run_number }}))
           echo "APP_VC=$VC" >> $GITHUB_ENV
           gradle assembleDebug -PappVersionCode=$VC --no-daemon --stacktrace
 
@@ -69,7 +69,7 @@ jobs:
           if "$NDK_BIN/llvm-objdump" -d "$SO" | grep -Eq '\b(smmla|ummla|usmmla)\b'; then
             echo "UNSAFE i8mm INSTRUCTION FOUND!"; exit 1;
           fi
-          echo "PASS: Native safety gate green."
+          echo "PASS: Native safety gate green (pinned llama.cpp b13517)."
 
       - name: 9. Publish Direct In-App Update Release (latest)
         env:
@@ -79,18 +79,18 @@ jobs:
           cat << JSON > version.json
           {
             "versionCode": ${APP_VC},
-            "versionName": "1.0.${APP_VC}-a06",
+            "versionName": "2.0.${APP_VC}-a06",
             "apkUrl": "https://github.com/${{ github.repository }}/releases/download/latest/PersonaPocketA06.apk"
           }
           JSON
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest PersonaPocketA06.apk version.json --clobber
-            gh release edit latest --title "PersonaPocket A06 (v1.0.${APP_VC}-a06)" --notes "Auto-verified build #${APP_VC}"
+            gh release edit latest --title "PersonaPocket A06 (v2.0.${APP_VC}-a06)" --notes "Auto-verified build #${APP_VC}"
           else
-            gh release create latest PersonaPocketA06.apk version.json --title "PersonaPocket A06 (v1.0.${APP_VC}-a06)" --notes "Auto-verified build #${APP_VC}"
+            gh release create latest PersonaPocketA06.apk version.json --title "PersonaPocket A06 (v2.0.${APP_VC}-a06)" --notes "Auto-verified build #${APP_VC}"
           fi
 
-      - name: 10. Upload Test Report & APK Artifacts
+      - name: 10. Upload HTML Test Report
         if: always()
         uses: actions/upload-artifact@v4
         with:

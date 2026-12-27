@@ -23,6 +23,7 @@ fun MemoryInspectorScreen(vm: MainViewModel) {
     var filterMode by remember { mutableStateOf("ALL") }
     var editingFact by remember { mutableStateOf<MemoryFactEntity?>(null) }
     var showAdd by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf<MemoryFactEntity?>(null) }
 
     val filtered = remember(facts, query, filterMode, activePersona) {
         facts.filter { f ->
@@ -43,7 +44,7 @@ fun MemoryInspectorScreen(vm: MainViewModel) {
     Scaffold(
         floatingActionButton = {
             FloatingActionButton(onClick = { showAdd = true }) {
-                Icon(Icons.Default.Add, contentDescription = "Add Memory Fact")
+                Icon(Icons.Default.Add, contentDescription = "Add Memory")
             }
         }
     ) { pad ->
@@ -51,7 +52,7 @@ fun MemoryInspectorScreen(vm: MainViewModel) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("Search remembered facts...") },
+                placeholder = { Text("Search saved memories...") },
                 leadingIcon = { Icon(Icons.Default.Search, null) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
@@ -61,12 +62,12 @@ fun MemoryInspectorScreen(vm: MainViewModel) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
             ) {
-                listOf("ALL" to "All", "SHARED" to "Shared", "PERSONA" to "Active Persona", "PINNED" to "Pinned").forEach { (k, lbl) ->
+                listOf("ALL" to "All", "SHARED" to "Shared", "PERSONA" to "This Persona", "PINNED" to "Pinned").forEach { (k, lbl) ->
                     FilterChip(selected = filterMode == k, onClick = { filterMode = k }, label = { Text(lbl) })
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Text("${filtered.size} active atomic facts (Tier 2 SQLite + FTS5)", style = MaterialTheme.typography.labelSmall)
+            Text("${filtered.size} saved memories", style = MaterialTheme.typography.labelSmall)
             Spacer(Modifier.height(6.dp))
 
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
@@ -75,7 +76,7 @@ fun MemoryInspectorScreen(vm: MainViewModel) {
                         Column(Modifier.padding(10.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    "[${f.category}] ${f.subject} · ${if (f.personaId == null) "Shared" else "Private"}",
+                                    "${f.category} · ${if (f.personaId == null) "Shared" else "Private"}",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f)
@@ -88,11 +89,11 @@ fun MemoryInspectorScreen(vm: MainViewModel) {
                                     )
                                 }
                                 IconButton(onClick = { editingFact = f }) { Icon(Icons.Default.Edit, contentDescription = "Edit") }
-                                IconButton(onClick = { vm.deleteFact(f.id) }) { Icon(Icons.Default.Delete, contentDescription = "Delete") }
+                                IconButton(onClick = { confirmDelete = f }) { Icon(Icons.Default.Delete, contentDescription = "Delete") }
                             }
                             Text(f.content, style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                "Source: ${f.source} · Recalled: ${f.accessCount}x · Importance: ${(f.importance * 100).toInt()}%",
+                                "Used ${f.accessCount}x · Importance ${(f.importance * 100).toInt()}%",
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
@@ -114,6 +115,17 @@ fun MemoryInspectorScreen(vm: MainViewModel) {
             }
         )
     }
+
+    // Phase 2.2: Memory Delete Confirmation
+    confirmDelete?.let { f ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("Delete Memory?") },
+            text = { Text("Forget: \"${f.content}\"?") },
+            confirmButton = { Button(onClick = { vm.deleteFact(f.id); confirmDelete = null }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } }
+        )
+    }
 }
 
 @Composable
@@ -132,18 +144,18 @@ private fun FactEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "Add Remembered Fact" else "Edit Memory Fact") },
+        title = { Text(if (initial == null) "Add Memory" else "Edit Memory") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(category, { category = it.uppercase() }, label = { Text("Category (IDENTITY/PREFERENCE/PROJECT/LORE)") })
-                OutlinedTextField(subject, { subject = it }, label = { Text("Subject Key (e.g. coffee, galaxy_a06)") })
-                OutlinedTextField(content, { content = it }, label = { Text("Atomic Fact (<=25 words)") }, minLines = 2)
+                OutlinedTextField(subject, { subject = it }, label = { Text("Topic (e.g. coffee, job, study)") })
+                OutlinedTextField(content, { content = it }, label = { Text("Fact to remember") }, minLines = 2)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Shared Across Personas", Modifier.weight(1f))
+                    Text("Share Across All Personas", Modifier.weight(1f))
                     Switch(checked = isShared, onCheckedChange = { isShared = it })
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Pin (High-Priority Recall)", Modifier.weight(1f))
+                    Text("Pin (Always Prioritize)", Modifier.weight(1f))
                     Switch(checked = isPinned, onCheckedChange = { isPinned = it })
                 }
                 Text("Importance: ${(importance * 100).toInt()}%", style = MaterialTheme.typography.labelSmall)

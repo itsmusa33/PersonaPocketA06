@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
@@ -15,7 +16,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ChatSessionEntity::class,
         ChatMessageEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -73,9 +74,43 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         @Volatile private var INSTANCE: AppDatabase? = null
 
+        // Real non-destructive migrations — NEVER wipe user data!
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                runCatching {
+                    db.execSQL("DROP TRIGGER IF EXISTS trg_mf_ai")
+                    db.execSQL("DROP TRIGGER IF EXISTS trg_mf_ad")
+                    db.execSQL("DROP TRIGGER IF EXISTS trg_mf_au")
+                    db.execSQL("DROP TRIGGER IF EXISTS trg_cs_ai")
+                    db.execSQL("DROP TRIGGER IF EXISTS trg_cs_ad")
+                    db.execSQL("DROP TRIGGER IF EXISTS trg_cs_au")
+                    db.execSQL("DROP TABLE IF EXISTS memory_facts_fts")
+                    db.execSQL("DROP TABLE IF EXISTS archive_sessions_fts")
+                }
+                installFts4Safely(db)
+                rebuildFts4Indexes(db)
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                var hasPromptText = false
+                db.query("PRAGMA table_info(chat_messages)").use { c ->
+                    val nameIdx = c.getColumnIndex("name")
+                    while (c.moveToNext()) {
+                        if (nameIdx >= 0 && c.getString(nameIdx) == "prompt_text") hasPromptText = true
+                    }
+                }
+                if (!hasPromptText) {
+                    db.execSQL("ALTER TABLE chat_messages ADD COLUMN prompt_text TEXT DEFAULT NULL")
+                }
+                installFts4Safely(db)
+            }
+        }
+
         fun get(context: Context): AppDatabase = INSTANCE ?: synchronized(this) {
             INSTANCE ?: Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "personapocket_a06.db")
-                .fallbackToDestructiveMigration()
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .addCallback(object : Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         super.onCreate(db)
@@ -86,8 +121,7 @@ abstract class AppDatabase : RoomDatabase() {
                 .build().also { INSTANCE = it }
         }
 
-        private fun installFts4Safely(db: SupportSQLiteDatabase) {
-            // Android system SQLite ships FTS4 (not FTS5); guarded so DB creation can never fail
+        fun installFts4Safely(db: SupportSQLiteDatabase) {
             runCatching {
                 db.execSQL("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS memory_facts_fts USING fts4(
@@ -137,6 +171,21 @@ abstract class AppDatabase : RoomDatabase() {
                         INSERT INTO archive_sessions_fts(docid, title, rolling_summary)
                         VALUES (new.rowid, new.title, new.rolling_summary);
                     END
+                """.trimIndent())
+            }
+        }
+
+        private fun rebuildFts4Indexes(db: SupportSQLiteDatabase) {
+            runCatching {
+                db.execSQL("DELETE FROM memory_facts_fts")
+                db.execSQL("""
+                    INSERT INTO memory_facts_fts(docid, subject, content, entities_csv)
+                    SELECT id, subject, content, entities_csv FROM memory_facts WHERE superseded_by_id IS NULL
+                """.trimIndent())
+                db.execSQL("DELETE FROM archive_sessions_fts")
+                db.execSQL("""
+                    INSERT INTO archive_sessions_fts(docid, title, rolling_summary)
+                    SELECT rowid, title, rolling_summary FROM chat_sessions
                 """.trimIndent())
             }
         }

@@ -152,5 +152,7 @@ data class ChatMessageEntity(
     val content: String,
     @ColumnInfo(name = "token_estimate") val tokenEstimate: Int = 0,
     @ColumnInfo(name = "pcr_rewritten") val pcrRewritten: Boolean = false,
-    @ColumnInfo(name = "created_at") val createdAt: Long
+    @ColumnInfo(name = "created_at") val createdAt: Long,
+    // Exact prompt text sent for USER turns (preserves [Mood/Memory] for 100% KV-cache reuse)
+    @ColumnInfo(name = "prompt_text") val promptText: String? = null
 )

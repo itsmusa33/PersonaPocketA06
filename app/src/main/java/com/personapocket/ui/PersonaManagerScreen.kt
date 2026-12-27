@@ -25,6 +25,7 @@ fun PersonaManagerScreen(vm: MainViewModel) {
     val models by vm.models.collectAsState()
     var editing by remember { mutableStateOf<PersonaEntity?>(null) }
     var showNew by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf<PersonaEntity?>(null) }
 
     Scaffold(
         floatingActionButton = {
@@ -39,7 +40,7 @@ fun PersonaManagerScreen(vm: MainViewModel) {
         ) {
             items(personas, key = { it.id }) { p ->
                 val isSelected = p.id == activeId
-                val boundModelName = models.firstOrNull { it.id == p.boundModelId }?.displayName ?: "Current Active Model"
+                val boundModelName = models.firstOrNull { it.id == p.boundModelId }?.displayName ?: "Default Active Model"
                 val boundLoraName = models.firstOrNull { it.id == p.boundLoraId }?.displayName
 
                 Card(
@@ -57,24 +58,20 @@ fun PersonaManagerScreen(vm: MainViewModel) {
                         Text(p.tagline, style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "BFI-2: O=${p.bfiOpenness} C=${p.bfiConscientiousness} E=${p.bfiExtraversion} A=${p.bfiAgreeableness} N=${p.bfiNeuroticism} · " +
-                                if (p.shareUserMemory) "Shared Memory" else "Isolated Memory",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                        Text(
-                            "Model: $boundModelName" + (if (boundLoraName != null) " + LoRA: $boundLoraName" else ""),
+                            "Memory: ${if (p.shareUserMemory) "Shared with others" else "Private"} · Model: $boundModelName" +
+                                (if (boundLoraName != null) " + $boundLoraName" else ""),
                             style = MaterialTheme.typography.labelSmall
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { vm.selectPersona(p.id) }, enabled = !isSelected) { Text("Switch") }
+                            Button(onClick = { vm.selectPersona(p.id) }, enabled = !isSelected) { Text("Use") }
                             OutlinedButton(onClick = { editing = p }) { Text("Edit") }
                             IconButton(onClick = { vm.resetLmsState(p.id) }) {
-                                Icon(Icons.Default.Refresh, contentDescription = "Reset L/M/S State")
+                                Icon(Icons.Default.Refresh, contentDescription = "Reset Mood")
                             }
                             if (personas.size > 1) {
-                                IconButton(onClick = { vm.deletePersona(p) }) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Delete")
+                                IconButton(onClick = { confirmDelete = p }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete Persona")
                                 }
                             }
                         }
@@ -90,11 +87,18 @@ fun PersonaManagerScreen(vm: MainViewModel) {
             baseModels = models.filter { !it.isLoraAdapter },
             loraModels = models.filter { it.isLoraAdapter },
             onDismiss = { showNew = false; editing = null },
-            onSave = {
-                vm.savePersona(it)
-                showNew = false
-                editing = null
-            }
+            onSave = { vm.savePersona(it); showNew = false; editing = null }
+        )
+    }
+
+    // Phase 2.2: Persona Delete Confirmation
+    confirmDelete?.let { p ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("Delete Persona?") },
+            text = { Text("Delete \"${p.name}\" along with all of its private chats and private memories?") },
+            confirmButton = { Button(onClick = { vm.deletePersona(p); confirmDelete = null }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } }
         )
     }
 }
@@ -121,6 +125,7 @@ private fun PersonaEditorDialog(
     var shareMem by remember { mutableStateOf(initial?.shareUserMemory ?: true) }
     var boundModelId by remember { mutableStateOf(initial?.boundModelId) }
     var boundLoraId by remember { mutableStateOf(initial?.boundLoraId) }
+    var showTraits by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -131,39 +136,44 @@ private fun PersonaEditorDialog(
                     OutlinedTextField(emoji, { emoji = it.take(4) }, label = { Text("Icon") }, modifier = Modifier.width(72.dp))
                     OutlinedTextField(name, { name = it }, label = { Text("Name") }, modifier = Modifier.weight(1f))
                 }
-                OutlinedTextField(tagline, { tagline = it }, label = { Text("Short Tagline") }, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(tier0, { tier0 = it }, label = { Text("Tier 0 Identity Anchor (<=180 words)") }, minLines = 3, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(rules, { rules = it }, label = { Text("Constitutional Rules (Anti-Boilerplate)") }, minLines = 2, modifier = Modifier.fillMaxWidth())
-
-                Text("BFI-2-Expanded Traits (keep 25-75 for realistic nuance)", style = MaterialTheme.typography.labelSmall)
-                TraitSlider("Openness", o) { o = it }
-                TraitSlider("Conscientiousness", c) { c = it }
-                TraitSlider("Extraversion", e) { e = it }
-                TraitSlider("Agreeableness", a) { a = it }
-                TraitSlider("Neuroticism", n) { n = it }
+                OutlinedTextField(tagline, { tagline = it }, label = { Text("Short Role") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(tier0, { tier0 = it }, label = { Text("Who is this persona?") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(rules, { rules = it }, label = { Text("Speaking Style & Rules") }, minLines = 2, modifier = Modifier.fillMaxWidth())
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Share Global User Facts", Modifier.weight(1f))
+                    Text("Share Your General Memories", Modifier.weight(1f))
                     Switch(checked = shareMem, onCheckedChange = { shareMem = it })
                 }
 
+                // Phase 2.7: Show ALL models and ALL LoRAs (no .take(4) cap!)
                 if (baseModels.isNotEmpty()) {
-                    Text("Bind Dedicated Fine-Tuned GGUF (optional)", style = MaterialTheme.typography.labelMedium)
+                    Text("Dedicated Model (${baseModels.size} available)", style = MaterialTheme.typography.labelMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(selected = boundModelId == null, onClick = { boundModelId = null }, label = { Text("Any") })
-                        baseModels.take(4).forEach { m ->
-                            FilterChip(selected = boundModelId == m.id, onClick = { boundModelId = m.id }, label = { Text(m.displayName.take(14)) })
+                        FilterChip(selected = boundModelId == null, onClick = { boundModelId = null }, label = { Text("Default Active") })
+                        baseModels.forEach { m ->
+                            FilterChip(selected = boundModelId == m.id, onClick = { boundModelId = m.id }, label = { Text(m.displayName) })
                         }
                     }
                 }
                 if (loraModels.isNotEmpty()) {
-                    Text("Bind LoRA Adapter (optional)", style = MaterialTheme.typography.labelMedium)
+                    Text("Style Add-on / LoRA (${loraModels.size} available)", style = MaterialTheme.typography.labelMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(selected = boundLoraId == null, onClick = { boundLoraId = null }, label = { Text("None") })
-                        loraModels.take(4).forEach { l ->
-                            FilterChip(selected = boundLoraId == l.id, onClick = { boundLoraId = l.id }, label = { Text(l.displayName.take(14)) })
+                        loraModels.forEach { l ->
+                            FilterChip(selected = boundLoraId == l.id, onClick = { boundLoraId = l.id }, label = { Text(l.displayName) })
                         }
                     }
+                }
+
+                TextButton(onClick = { showTraits = !showTraits }) {
+                    Text(if (showTraits) "Hide Advanced Personality Sliders" else "Show Advanced Personality Sliders")
+                }
+                if (showTraits) {
+                    TraitSlider("Curiosity (Openness)", o) { o = it }
+                    TraitSlider("Organization (Conscientiousness)", c) { c = it }
+                    TraitSlider("Talkativeness (Extraversion)", e) { e = it }
+                    TraitSlider("Warmth (Agreeableness)", a) { a = it }
+                    TraitSlider("Sensitivity (Neuroticism)", n) { n = it }
                 }
             }
         },

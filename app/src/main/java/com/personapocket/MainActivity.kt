@@ -2,6 +2,7 @@ package com.personapocket
 
 import android.content.ComponentCallbacks2
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -14,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import com.personapocket.ui.*
 import com.personapocket.ui.theme.PersonaPocketTheme
+import com.personapocket.voice.VoiceState
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -21,7 +23,20 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            PersonaPocketTheme {
+            val themeMode by vm.themeMode.collectAsState()
+            val isGenerating by vm.isGenerating.collectAsState()
+            val voiceState by vm.voiceState.collectAsState()
+
+            // Phase 2.8: Keep screen awake while generating or during active voice conversation
+            LaunchedEffect(isGenerating, voiceState) {
+                if (isGenerating || voiceState != VoiceState.IDLE) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
+            PersonaPocketTheme(themeMode = themeMode) {
                 PersonaPocketRoot(vm)
             }
         }
@@ -75,7 +90,7 @@ private fun PersonaPocketRoot(vm: MainViewModel) {
     ) { innerPadding ->
         Box(Modifier.padding(innerPadding)) {
             when (tab) {
-                0 -> ChatScreen(vm)
+                0 -> ChatScreen(vm, onOpenModels = { tab = 2 })
                 1 -> PersonaManagerScreen(vm)
                 2 -> ModelManagerScreen(vm)
                 3 -> MemoryInspectorScreen(vm)

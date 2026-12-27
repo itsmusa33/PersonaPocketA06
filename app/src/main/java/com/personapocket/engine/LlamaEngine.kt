@@ -22,13 +22,23 @@ data class LoadedModelState(
     val loraPath: String? = null,
     val nCtx: Int,
     val nThreads: Int,
-    val ultraLowKv: Boolean
+    val ultraLowKv: Boolean,
+    val loadTimeMs: Long = 0L
 )
 
 data class GenerationResult(
     val text: String,
     val tokensPerSecond: Float,
-    val generatedTokens: Int
+    val generatedTokens: Int,
+    val ttftMs: Long = 0L
+)
+
+data class BenchmarkRow(
+    val threads: Int,
+    val loadMs: Long,
+    val ttftMs: Long,
+    val tokPerSec: Float,
+    val error: String? = null
 )
 
 class LlamaEngine(private val context: Context) : TokenCounter {
@@ -106,12 +116,13 @@ class LlamaEngine(private val context: Context) : TokenCounter {
             val prefillThreads = if (profile.isThermallyThrottled) 4 else 6
             val safeCtx = requestedCtx.coerceIn(1024, if (profile.isSixGbOrHigher) 3072 else 2048)
 
-            // nBatch=256, nUbatch=128 + 6 prefill threads = 2.5x faster prompt processing on Helio G85
+            val t0 = System.nanoTime()
             val ok = nativeLoadModel(modelPath, loraPath, loraScale, safeCtx, safeThreads, prefillThreads, 256, 128, ultraLowKv)
+            val loadMs = (System.nanoTime() - t0) / 1_000_000L
             if (!ok) {
                 Result.failure(RuntimeException("llama.cpp failed to load model. Verify GGUF integrity or --no-mtp export."))
             } else {
-                val state = LoadedModelState(modelId, modelPath, loraId, loraPath, safeCtx, safeThreads, ultraLowKv)
+                val state = LoadedModelState(modelId, modelPath, loraId, loraPath, safeCtx, safeThreads, ultraLowKv, loadMs)
                 loadedState = state
                 Result.success(state)
             }
@@ -153,23 +164,69 @@ class LlamaEngine(private val context: Context) : TokenCounter {
         stopStrings: Array<String>,
         onToken: (String) -> Unit
     ): GenerationResult = withContext(Dispatchers.IO) {
-        if (!nativeLoaded || loadedState == null) return@withContext GenerationResult("", 0f, 0)
+        if (!nativeLoaded || loadedState == null) return@withContext GenerationResult("", 0f, 0, 0L)
         mutex.withLock {
             var tokenCount = 0
             val startNs = System.nanoTime()
+            var firstTokenNs = 0L
             val outBytes = nativeGenerate(
                 prompt.toByteArray(Charsets.UTF_8), maxTokens, temperature, topP, repeatPenalty, stopStrings,
                 object : TokenStreamCallback {
                     override fun onTokenBytes(utf8Bytes: ByteArray) {
+                        if (firstTokenNs == 0L) firstTokenNs = System.nanoTime()
                         tokenCount++
                         onToken(String(utf8Bytes, Charsets.UTF_8))
                     }
                 }
             )
+            val endNs = System.nanoTime()
             val text = String(outBytes, Charsets.UTF_8)
-            val elapsedSec = ((System.nanoTime() - startNs) / 1e9f).coerceAtLeast(0.01f)
+            val ttftMs = if (firstTokenNs > 0L) (firstTokenNs - startNs) / 1_000_000L else (endNs - startNs) / 1_000_000L
+            val decodeSec = if (firstTokenNs > 0L && tokenCount > 1) {
+                ((endNs - firstTokenNs) / 1e9f).coerceAtLeast(0.01f)
+            } else {
+                ((endNs - startNs) / 1e9f).coerceAtLeast(0.01f)
+            }
             val approxTokens = if (tokenCount > 0) tokenCount else ceil(text.length / 4.0).toInt()
-            GenerationResult(text.trim(), approxTokens / elapsedSec, approxTokens)
+            GenerationResult(text.trim(), approxTokens / decodeSec, approxTokens, ttftMs)
         }
+    }
+
+    // Phase 3.1: Real on-device benchmark across 2, 3, and 4 threads (Load ms, TTFT ms, tok/s)
+    suspend fun runBenchmark(
+        modelId: String,
+        modelPath: String,
+        nCtx: Int,
+        ultraLowKv: Boolean,
+        threadCounts: List<Int> = listOf(2, 3, 4),
+        onProgress: (String) -> Unit
+    ): List<BenchmarkRow> = withContext(Dispatchers.IO) {
+        val rows = mutableListOf<BenchmarkRow>()
+        val benchPrompt = "<|im_start|>system\nBe concise.<|im_end|>\n<|im_start|>user\nExplain in two short sentences why offline AI on a phone protects privacy.<|im_end|>\n<|im_start|>assistant\n"
+        val stops = arrayOf("<|im_end|>", "<|eot_id|>", "<end_of_turn>")
+
+        for (t in threadCounts) {
+            val prof = DeviceProfileHelper.inspect(context)
+            val block = prof.safetyBlockReason()
+            if (block != null) {
+                rows.add(BenchmarkRow(t, 0L, 0L, 0f, block))
+                break
+            }
+            onProgress("Testing $t threads (loading model)...")
+            val loadRes = loadModel(
+                modelId = modelId, modelPath = modelPath, requestedCtx = nCtx,
+                requestedThreads = t, ultraLowKv = ultraLowKv, allowTightOverride = false
+            )
+            if (loadRes.isFailure) {
+                rows.add(BenchmarkRow(t, 0L, 0L, 0f, loadRes.exceptionOrNull()?.message ?: "Load failed"))
+                continue
+            }
+            val loadMs = loadRes.getOrThrow().loadTimeMs
+            clearKvCache()
+            onProgress("Testing $t threads (generating 48 tokens)...")
+            val gen = generate(benchPrompt, 48, 0.2f, 0.9f, 1.05f, stops) {}
+            rows.add(BenchmarkRow(t, loadMs, gen.ttftMs, gen.tokensPerSecond, null))
+        }
+        rows
     }
 }

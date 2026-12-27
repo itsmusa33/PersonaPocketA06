@@ -40,10 +40,24 @@ class LmsStateEngineTest {
     }
 
     @Test
-    fun pcr_detectsBoilerplateAndCrisisGuardrailWorks() {
+    fun crisisGuardrail_detectsEnglishUrduAndRomanUrduAndIgnoresBenignText() {
+        // English
+        assertTrue(LmsStateEngine.isCrisisDistress("I want to kill myself tonight"))
+        assertTrue(LmsStateEngine.isCrisisDistress("Thinking about self-harm"))
+        // Roman Urdu
+        assertTrue(LmsStateEngine.isCrisisDistress("Mujhe lagta hai main khudkushi kar loon"))
+        assertTrue(LmsStateEngine.isCrisisDistress("ab main marna chahta hoon"))
+        assertTrue(LmsStateEngine.isCrisisDistress("jeena nahi chahti ab"))
+        // Urdu Script
+        assertTrue(LmsStateEngine.isCrisisDistress("میں خودکشی کرنا چاہتا ہوں"))
+        assertTrue(LmsStateEngine.isCrisisDistress("اب میں مرنا چاہتا ہوں"))
+        assertTrue(LmsStateEngine.isCrisisDistress("مجھے اب جینے کا دل نہیں"))
+        // Benign everyday chat (English + Roman Urdu + Urdu)
+        assertFalse(LmsStateEngine.isCrisisDistress("My phone battery drops fast when gaming"))
+        assertFalse(LmsStateEngine.isCrisisDistress("Aaj main thora thaka hua hoon"))
+        assertFalse(LmsStateEngine.isCrisisDistress("آج موسم بہت اچھا ہے"))
+        // PCR boilerplate
         assertNotNull(LmsStateEngine.detectBoilerplateDrift("As an AI language model, I have no feelings.", testPersona))
         assertNull(LmsStateEngine.detectBoilerplateDrift("Let's trim your context window to 1536 tokens.", testPersona))
-        assertTrue(LmsStateEngine.isCrisisDistress("I feel like I want to hurt myself tonight"))
-        assertFalse(LmsStateEngine.isCrisisDistress("My phone battery drops fast when gaming"))
     }
 }

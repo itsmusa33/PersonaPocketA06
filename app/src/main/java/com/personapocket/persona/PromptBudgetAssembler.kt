@@ -5,6 +5,7 @@ import com.personapocket.engine.TokenCounter
 
 data class AssembledPrompt(
     val formattedPrompt: String,
+    val renderedUserMessage: String,
     val stopStrings: Array<String>,
     val estimatedPromptTokens: Int,
     val reservedOutputTokens: Int
@@ -23,10 +24,11 @@ object PromptBudgetAssembler {
         tier3Snippets: List<Pair<String, String>>,
         currentUserMessage: String,
         nCtx: Int,
+        isVoiceMode: Boolean = false,
         pcrCorrectionNote: String? = null
     ): AssembledPrompt {
-        // Snappy output budgets for fast answers on Helio G85
         val maxOutputTokens = when {
+            isVoiceMode -> 80 // Phase 4.5: Voice mode strict <= 80 tokens
             nCtx <= 1024 -> 140
             nCtx <= 1536 -> 160
             else -> 200
@@ -34,7 +36,7 @@ object PromptBudgetAssembler {
         val tier2Cap = if (nCtx <= 1024) 90 else 140
         val tier3Cap = 100
 
-        // FROZEN System Prompt (100% identical across turns -> full llama.cpp KV-cache reuse!)
+        // FROZEN System Prompt (never mutates across turns -> 100% KV-cache prefix stability)
         val frozenSystem = buildString {
             appendLine(persona.tier0IdentityAnchor.trim())
             appendLine(persona.constitutionalRules.trim())
@@ -42,14 +44,19 @@ object PromptBudgetAssembler {
             append(LmsStateEngine.formatBfiExpandedCue(persona))
         }
 
-        // Dynamic context (L/M/S state + Tier 2 facts) attached to the CURRENT turn ONLY
-        // so previous turns stay 100% cached in KV memory!
+        // Phase 3.2: Avoid repeating facts already embedded in prior promptText turns in this window
+        val alreadyInjected = recentMessagesAsc.mapNotNull { it.promptText }.joinToString("\n")
+        val freshFacts = tier2Facts.filter { f -> !alreadyInjected.contains(f.content.trim(), ignoreCase = true) }
+
         val dynamicNotes = buildString {
             append("[Mood: ${lms.currentMoodLabel}]")
-            if (tier2Facts.isNotEmpty()) {
+            if (isVoiceMode) {
+                append(" [Voice: reply in 1-2 short natural spoken sentences, plain text only, no lists or markdown.]")
+            }
+            if (freshFacts.isNotEmpty()) {
                 var used = 0
                 val factsStr = StringBuilder()
-                for (f in tier2Facts) {
+                for (f in freshFacts) {
                     val item = " ${f.content.trim()}"
                     val c = engine.countTokens(item)
                     if (used + c > tier2Cap) break
@@ -68,7 +75,7 @@ object PromptBudgetAssembler {
                     used += c
                 }
             }
-            if (session.rollingSummary.isNotBlank()) {
+            if (session.rollingSummary.isNotBlank() && !alreadyInjected.contains(session.rollingSummary.take(40))) {
                 append(" [Earlier: ${session.rollingSummary.take(220)}]")
             }
             if (pcrCorrectionNote != null) {
@@ -76,15 +83,17 @@ object PromptBudgetAssembler {
             }
         }
 
-        val enrichedUserMsg = "$dynamicNotes\n$currentUserMessage"
+        val renderedUserMsg = "$dynamicNotes\n$currentUserMessage"
 
         val hardPromptBudget = (nCtx - maxOutputTokens - 48).coerceAtLeast(256)
-        val baseCost = engine.countTokens(frozenSystem) + engine.countTokens(enrichedUserMsg) + 36
+        val baseCost = engine.countTokens(frozenSystem) + engine.countTokens(renderedUserMsg) + 36
         var remainingForHistory = (hardPromptBudget - baseCost).coerceAtLeast(0)
 
         val keptHistory = ArrayDeque<ChatMessageEntity>()
         for (msg in recentMessagesAsc.asReversed()) {
-            val cost = engine.countTokens(msg.content) + 10
+            // Replay exact promptText for past USER turns so KV-cache prefix matches 100% byte-for-byte!
+            val effectiveText = if (msg.role == "USER") (msg.promptText ?: msg.content) else msg.content
+            val cost = engine.countTokens(effectiveText) + 10
             if (cost > remainingForHistory) break
             keptHistory.addFirst(msg)
             remainingForHistory -= cost
@@ -98,10 +107,11 @@ object PromptBudgetAssembler {
             disableThinking = model.disableThinking && model.architecture.contains("qwen3", ignoreCase = true),
             systemText = frozenSystem,
             history = keptHistory.toList(),
-            userText = enrichedUserMsg
+            userText = renderedUserMsg
         )
         return AssembledPrompt(
             formattedPrompt = formatted,
+            renderedUserMessage = renderedUserMsg,
             stopStrings = stops,
             estimatedPromptTokens = engine.countTokens(formatted),
             reservedOutputTokens = maxOutputTokens
@@ -130,8 +140,9 @@ object PromptBudgetAssembler {
                 sb.append("<|start_header_id|>system<|end_header_id|>\n\n").append(systemText).append("<|eot_id|>")
                 history.forEach { m ->
                     val role = if (m.role == "USER") "user" else "assistant"
+                    val txt = if (m.role == "USER") (m.promptText ?: m.content) else m.content
                     sb.append("<|start_header_id|>").append(role).append("<|end_header_id|>\n\n")
-                        .append(m.content).append("<|eot_id|>")
+                        .append(txt).append("<|eot_id|>")
                 }
                 sb.append("<|start_header_id|>user<|end_header_id|>\n\n").append(userText).append("<|eot_id|>")
                 sb.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
@@ -145,12 +156,13 @@ object PromptBudgetAssembler {
                 } else {
                     history.forEach { m ->
                         val role = if (m.role == "USER") "user" else "model"
+                        val txt = if (m.role == "USER") (m.promptText ?: m.content) else m.content
                         sb.append("<start_of_turn>").append(role).append("\n")
                         if (role == "user" && firstUser) {
                             sb.append(systemText).append("\n\n")
                             firstUser = false
                         }
-                        sb.append(m.content).append("<end_of_turn>\n")
+                        sb.append(txt).append("<end_of_turn>\n")
                     }
                     sb.append("<start_of_turn>user\n").append(userText).append("<end_of_turn>\n")
                 }
@@ -162,7 +174,8 @@ object PromptBudgetAssembler {
                 sb.append("<|im_start|>system\n").append(systemText).append("<|im_end|>\n")
                 history.forEach { m ->
                     val role = if (m.role == "USER") "user" else "assistant"
-                    sb.append("<|im_start|>").append(role).append("\n").append(m.content).append("<|im_end|>\n")
+                    val txt = if (m.role == "USER") (m.promptText ?: m.content) else m.content
+                    sb.append("<|im_start|>").append(role).append("\n").append(txt).append("<|im_end|>\n")
                 }
                 sb.append("<|im_start|>user\n").append(userText).append("<|im_end|>\n")
                 sb.append("<|im_start|>assistant\n")

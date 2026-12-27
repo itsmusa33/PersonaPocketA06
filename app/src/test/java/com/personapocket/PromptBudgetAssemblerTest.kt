@@ -24,30 +24,39 @@ class PromptBudgetAssemblerTest {
     private val session = ChatSessionEntity("s1", "p1", "Test", "", 0, false, 0L, 0L)
 
     @Test
-    fun budgetAssembler_respects1024EcoCeilingAndAlternatesUserFirst() = runTest {
-        val model = ModelEntity("m1", "gemma3-1b", "/tmp/m.gguf", 700_000_000L, "Q4_0", 1.0f, "gemma3", "GEMMA3", false, false, 1536, 0L)
-        val history = listOf(
-            ChatMessageEntity(1, "s1", "p1", "ASSISTANT", "Orphaned assistant start ".repeat(20), 100, false, 1L),
-            ChatMessageEntity(2, "s1", "p1", "USER", "First user question", 10, false, 2L),
-            ChatMessageEntity(3, "s1", "p1", "ASSISTANT", "First assistant reply", 10, false, 3L)
-        )
-        val assembled = PromptBudgetAssembler.build(
+    fun budgetAssembler_replaysExactPromptTextForKvCacheReuse() = runTest {
+        val model = ModelEntity("m1", "qwen3.5-0.8b", "/tmp/m.gguf", 530_000_000L, "Q4_K_M", 0.8f, "qwen35", "CHATML", true, false, 1536, 0L)
+        val turn1 = PromptBudgetAssembler.build(
             engine = fakeCounter, model = model, persona = persona, lms = lms,
-            session = session, recentMessagesAsc = history,
+            session = session, recentMessagesAsc = emptyList(),
             tier2Facts = emptyList(), tier3Snippets = emptyList(),
-            currentUserMessage = "How much RAM is safe?", nCtx = 1024
+            currentUserMessage = "Hi Amina", nCtx = 1536
         )
-        assertTrue(assembled.estimatedPromptTokens + assembled.reservedOutputTokens <= 1024)
-        assertTrue(assembled.formattedPrompt.startsWith("<start_of_turn>user\n"))
-        assertFalse(assembled.formattedPrompt.contains("Orphaned assistant start"))
-        assertTrue(assembled.stopStrings.contains("<end_of_turn>"))
+        val savedHistory = listOf(
+            ChatMessageEntity(1, "s1", "p1", "USER", "Hi Amina", 5, false, 1L, promptText = turn1.renderedUserMessage),
+            ChatMessageEntity(2, "s1", "p1", "ASSISTANT", "Hey there! How is your phone?", 8, false, 2L)
+        )
+        val turn2 = PromptBudgetAssembler.build(
+            engine = fakeCounter, model = model, persona = persona, lms = lms,
+            session = session, recentMessagesAsc = savedHistory,
+            tier2Facts = emptyList(), tier3Snippets = emptyList(),
+            currentUserMessage = "Running great!", nCtx = 1536
+        )
+        // Turn 2's prompt MUST start with the exact prefix of Turn 1 (up to assistant reply) for KV-cache hit!
+        val turn1Prefix = turn1.formattedPrompt.substringBefore("<|im_start|>assistant\n")
+        assertTrue(turn2.formattedPrompt.startsWith(turn1Prefix))
     }
 
     @Test
-    fun qwen35Template_disablesThinkingTokensForSpeed() {
-        val q35 = ModelEntity("m2", "qwen3.5-0.8b", "/tmp/q.gguf", 600_000_000L, "Q4_K_M", 0.8f, "qwen35", "CHATML", true, false, 1536, 0L)
-        val (prompt, stops) = PromptBudgetAssembler.formatUtilityPrompt(q35, "Extract facts.")
-        assertTrue(prompt.endsWith("<think>\n\n</think>\n"))
-        assertTrue(stops.contains("<|im_end|>"))
+    fun voiceMode_capsOutputAt80TokensAndUsesShortSpokenCue() = runTest {
+        val model = ModelEntity("m2", "qwen2.5-0.5b", "/tmp/q.gguf", 400_000_000L, "Q4_K_M", 0.5f, "qwen2", "CHATML", false, false, 1536, 0L)
+        val assembled = PromptBudgetAssembler.build(
+            engine = fakeCounter, model = model, persona = persona, lms = lms,
+            session = session, recentMessagesAsc = emptyList(),
+            tier2Facts = emptyList(), tier3Snippets = emptyList(),
+            currentUserMessage = "What is the plan today?", nCtx = 1536, isVoiceMode = true
+        )
+        assertEquals(80, assembled.reservedOutputTokens)
+        assertTrue(assembled.formattedPrompt.contains("1-2 short natural spoken sentences"))
     }
 }

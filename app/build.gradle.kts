@@ -5,13 +5,14 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
-val ciVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 3
+val ciVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 10
 
 android {
     namespace = "com.personapocket"
     compileSdk = 35
     ndkVersion = "27.2.12479018"
 
+    // Kept unchanged per Phase 5.3 exception so updates install in-place without data loss
     signingConfigs {
         if (file("a06-dev.jks").exists()) {
             create("devFixed") {
@@ -28,7 +29,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = ciVersionCode
-        versionName = "1.0.$ciVersionCode-a06"
+        versionName = "2.0.$ciVersionCode-a06"
 
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
@@ -97,4 +98,5 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
+    testImplementation("org.json:json:20240303")
 }

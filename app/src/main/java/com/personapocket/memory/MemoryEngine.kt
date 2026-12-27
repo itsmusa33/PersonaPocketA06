@@ -17,21 +17,52 @@ data class AutoMemoryOutcome(
     val factsSavedCount: Int
 )
 
-class MemoryEngine(private val db: AppDatabase) {
-    private val dao = db.dao()
+data class FastRuleCandidate(
+    val category: String,
+    val subject: String,
+    val content: String,
+    val importance: Float,
+    val isPinned: Boolean = false
+)
 
-    private val archiveCueRegex = Regex(
-        "\\b(last week|earlier we|remember when|previously|past conversation|before we talked|archive)\\b",
+object FastMemoryRuleParser {
+    // Words/phrases that express temporary mood/state or vague quantifiers — NEVER an occupation!
+    private val nonOccupationLeadWords = setOf(
+        "bit", "little", "lot", "very", "so", "really", "pretty", "quite", "kind", "sort",
+        "tired", "sleepy", "exhausted", "hungry", "thirsty", "bored", "stressed", "sad",
+        "happy", "angry", "upset", "busy", "sick", "ill", "fine", "okay", "ok", "good",
+        "bad", "great", "nervous", "worried", "anxious", "confused", "lost", "done", "ready",
+        "mess", "wreck", "fan", "big", "huge", "person", "guy", "girl", "man", "woman", "human",
+        "friend", "brother", "sister", "son", "daughter", "husband", "wife", "boy", "kid", "child"
+    )
+
+    private val knownOccupations = setOf(
+        "engineer", "developer", "programmer", "coder", "student", "intern", "doctor", "nurse",
+        "surgeon", "dentist", "pharmacist", "teacher", "professor", "lecturer", "tutor", "lawyer",
+        "advocate", "accountant", "auditor", "analyst", "manager", "director", "architect", "designer",
+        "artist", "writer", "author", "journalist", "editor", "photographer", "musician", "chef",
+        "baker", "driver", "pilot", "mechanic", "technician", "electrician", "plumber", "carpenter",
+        "tailor", "barber", "farmer", "soldier", "officer", "scientist", "researcher", "chemist",
+        "physicist", "biologist", "economist", "historian", "therapist", "counselor", "consultant",
+        "freelancer", "founder", "entrepreneur", "contractor", "merchant", "shopkeeper", "banker",
+        "cashier", "waiter", "receptionist", "librarian", "translator", "marketer", "recruiter",
+        "coach", "trainer", "clerk", "worker", "specialist", "coordinator", "operator", "assistant"
+    )
+
+    private val explicitJobRegex = Regex(
+        "\\b(?:i work as|my job is|my profession is|i am employed as)\\s+(?:a |an )?([A-Za-z][A-Za-z\\s-]{2,36})",
+        RegexOption.IGNORE_CASE
+    )
+    private val iamRoleRegex = Regex(
+        "\\b(?:i am|i'm)\\s+(?:a|an)\\s+([A-Za-z][A-Za-z\\s-]{2,36})",
         RegexOption.IGNORE_CASE
     )
 
-    // Stage A: Instant zero-CPU-cost extractors for obvious personal disclosures
-    private val fastRules = listOf(
+    private val generalRules = listOf(
         Triple(Regex("\\bmy name is ([A-Za-z][A-Za-z\\s]{1,24})", RegexOption.IGNORE_CASE), "IDENTITY", "user_name"),
         Triple(Regex("\\bcall me ([A-Za-z][A-Za-z\\s]{1,20})", RegexOption.IGNORE_CASE), "IDENTITY", "user_name"),
         Triple(Regex("\\bi(?:'m| am) from ([A-Za-z][A-Za-z\\s,]{2,32})", RegexOption.IGNORE_CASE), "IDENTITY", "location"),
         Triple(Regex("\\bi live in ([A-Za-z][A-Za-z\\s,]{2,32})", RegexOption.IGNORE_CASE), "IDENTITY", "location"),
-        Triple(Regex("\\bi (?:work as|am a|am an) ([A-Za-z][A-Za-z\\s-]{2,36})", RegexOption.IGNORE_CASE), "IDENTITY", "occupation"),
         Triple(Regex("\\bi (?:study|am studying) ([^.!?\\n]{3,55})", RegexOption.IGNORE_CASE), "IDENTITY", "education"),
         Triple(Regex("\\bi(?:'m| am) (?:working on|building) ([^.!?\\n]{4,65})", RegexOption.IGNORE_CASE), "PROJECT", "current_project"),
         Triple(Regex("\\bmy goal is ([^.!?\\n]{4,65})", RegexOption.IGNORE_CASE), "PROJECT", "goal"),
@@ -42,13 +73,73 @@ class MemoryEngine(private val db: AppDatabase) {
         Triple(Regex("\\bremember that ([^.!?\\n]{6,90})", RegexOption.IGNORE_CASE), "LORE", "explicit_note")
     )
 
-    private val personalSignalRegex = Regex(
-        "\\b(my|i am|i'm|i have|i want|i need|i use|i like|i love|i hate|exam|university|college|job|family|brother|sister|friend|project|plan|birthday|phone)\\b",
+    private fun cleanOccupationPhrase(raw: String, strictRoleCheck: Boolean): String? {
+        val trimmed = raw
+            .split(Regex("\\b(today|now|right now|lately|recently|because|and|but|so|at|in|for|with|who|that)\\b", RegexOption.IGNORE_CASE))[0]
+            .trim()
+            .trimEnd('.', ',', ';', '!', '?')
+        val words = trimmed.lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.isEmpty() || words.size > 4) return null
+        if (words.any { it in nonOccupationLeadWords }) return null
+        if (strictRoleCheck) {
+            val head = words.last()
+            val isRole = head in knownOccupations ||
+                (head.length >= 6 && (head.endsWith("eer") || head.endsWith("ist") || head.endsWith("ian") || head.endsWith("developer") || head.endsWith("manager")))
+            if (!isRole) return null
+        }
+        return trimmed
+    }
+
+    fun extractCandidates(userText: String): List<FastRuleCandidate> {
+        val out = mutableListOf<FastRuleCandidate>()
+
+        // 1. Strict occupation parsing (fixes "I am a bit tired today" false positive!)
+        val explicitJob = explicitJobRegex.find(userText)?.groupValues?.get(1)?.let { cleanOccupationPhrase(it, strictRoleCheck = false) }
+        val implicitJob = if (explicitJob == null) {
+            iamRoleRegex.find(userText)?.groupValues?.get(1)?.let { cleanOccupationPhrase(it, strictRoleCheck = true) }
+        } else null
+        val job = explicitJob ?: implicitJob
+        if (job != null) {
+            out.add(FastRuleCandidate("IDENTITY", "occupation", "User works as $job.", 0.88f))
+        }
+
+        // 2. General durable personal rules
+        for ((regex, category, subject) in generalRules) {
+            val value = regex.find(userText)?.groupValues?.get(1)?.trim()?.trimEnd('.', ',', ';') ?: continue
+            if (value.length < 2) continue
+            val content = when (subject) {
+                "user_name" -> "User's name is $value."
+                "location" -> "User lives in $value."
+                "education" -> "User studies $value."
+                "current_project" -> "User is working on $value."
+                "goal" -> "User's goal is $value."
+                "preference" -> "User prefers $value."
+                "favorite" -> "User's favorite $value."
+                "likes" -> "User likes $value."
+                "dislikes" -> "User dislikes $value."
+                else -> "User noted: $value."
+            }
+            out.add(
+                FastRuleCandidate(
+                    category = category,
+                    subject = subject,
+                    content = content,
+                    importance = if (category == "IDENTITY" || subject == "explicit_note") 0.90f else 0.74f,
+                    isPinned = subject == "user_name"
+                )
+            )
+        }
+        return out
+    }
+}
+
+class MemoryEngine(private val db: AppDatabase) {
+    private val dao = db.dao()
+
+    private val archiveCueRegex = Regex(
+        "\\b(last week|earlier we|remember when|previously|past conversation|before we talked|archive)\\b",
         RegexOption.IGNORE_CASE
     )
-
-    fun looksWorthEvaluating(userText: String): Boolean =
-        userText.length >= 28 && personalSignalRegex.containsMatchIn(userText)
 
     suspend fun retrieveForTurn(
         query: String,
@@ -116,39 +207,21 @@ class MemoryEngine(private val db: AppDatabase) {
     }
 
     suspend fun extractFastRuleFacts(userText: String, persona: PersonaEntity): Int {
-        var saved = 0
-        for ((regex, category, defaultSubject) in fastRules) {
-            val match = regex.find(userText) ?: continue
-            val value = match.groupValues[1].trim().trimEnd('.', ',', ';')
-            if (value.length < 2) continue
-            val content = when (defaultSubject) {
-                "user_name" -> "User's name is $value."
-                "location" -> "User lives in $value."
-                "occupation" -> "User works as $value."
-                "education" -> "User studies $value."
-                "current_project" -> "User is working on $value."
-                "goal" -> "User's goal is $value."
-                "preference" -> "User prefers $value."
-                "favorite" -> "User's favorite $value."
-                "likes" -> "User likes $value."
-                "dislikes" -> "User dislikes $value."
-                else -> "User noted: $value."
-            }
+        val candidates = FastMemoryRuleParser.extractCandidates(userText)
+        candidates.forEach { c ->
             upsertAtomicFact(
                 personaId = if (persona.shareUserMemory) null else persona.id,
-                category = category,
-                subject = defaultSubject,
-                content = content,
-                importance = if (category == "IDENTITY" || defaultSubject == "explicit_note") 0.90f else 0.74f,
-                isPinned = defaultSubject == "user_name",
+                category = c.category,
+                subject = c.subject,
+                content = c.content,
+                importance = c.importance,
+                isPinned = c.isPinned,
                 source = "RULE_FAST"
             )
-            saved++
         }
-        return saved
+        return candidates.size
     }
 
-    // Autonomous Self-Deciding Memory Gate: model decides STORE|NONE vs durable FACT| lines
     suspend fun autoDecideAndConsolidateMemory(
         engine: LlamaEngine,
         model: ModelEntity,
@@ -163,23 +236,20 @@ class MemoryEngine(private val db: AppDatabase) {
             "${if (it.role == "USER") "User" else persona.name}: ${it.content.take(200)}"
         }
         val instruction = """
-            You are an autonomous memory gate. Decide whether the User's messages contain any durable personal fact, preference, goal, project, relationship, or life event worth remembering in future conversations.
-            Rules:
-            - Ignore greetings, jokes, generic questions, and temporary small talk.
-            - If NOTHING is worth storing long-term, output: STORE|NONE
-            - Otherwise output 1 to 3 lines in exact format:
-              FACT|CATEGORY|short_subject_key|concise atomic fact under 18 words|importance_1_to_5
-            - Allowed categories: IDENTITY, PREFERENCE, PROJECT, RELATIONSHIP, EVENT, LORE.
-            - Also output 1 line: SUMMARY|<1-2 sentence summary of this chat>
+            Decide whether the User's messages contain any durable personal fact, preference, goal, project, or relationship worth remembering later.
+            Ignore temporary moods (tired, busy), greetings, and small talk.
+            If nothing is worth storing long-term, output: STORE|NONE
+            Otherwise output 1-3 lines: FACT|CATEGORY|subject_key|short atomic fact under 18 words|importance_1_to_5
+            Also output: SUMMARY|<1-2 sentence summary>
             Previous summary: ${session.rollingSummary.ifBlank { "None" }}
-            Recent conversation:
+            Conversation:
             $transcript
         """.trimIndent()
 
         val (formattedPrompt, stops) = PromptBudgetAssembler.formatUtilityPrompt(model, instruction)
         val result = engine.generate(
             prompt = formattedPrompt,
-            maxTokens = 140,
+            maxTokens = 110,
             temperature = 0.1f,
             topP = 0.85f,
             repeatPenalty = 1.05f,
@@ -200,7 +270,6 @@ class MemoryEngine(private val db: AppDatabase) {
                     val subj = parts[2].trim().lowercase().replace(Regex("[^a-z0-9_]"), "_").take(28).ifBlank { "general" }
                     val content = parts[3].trim().take(140)
                     val impScore = (parts.getOrNull(4)?.trim()?.toFloatOrNull() ?: 3f).coerceIn(1f, 5f)
-                    // Self-gate: only store facts the model rates >= 3/5 importance
                     if (content.length >= 8 && impScore >= 3f) {
                         upsertAtomicFact(
                             personaId = if (persona.shareUserMemory) null else persona.id,
