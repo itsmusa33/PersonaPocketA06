@@ -1,5 +1,3 @@
-### `setup_repo.py`
-```python
 #!/usr/bin/env python3
 """
 One-file generator for PersonaPocketA06 (Samsung Galaxy A06 SM-A065F/DS).
@@ -247,7 +245,6 @@ dependencies {
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 100% offline, zero root, zero background services, compact ART heap -->
     <application
         android:allowBackup="true"
         android:label="PersonaPocket A06"
@@ -273,7 +270,6 @@ project(personallama LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Pin Helio G85 exact ISA (ARMv8.2-A + dotprod + fp16, NO i8mm/sve -> prevents SIGILL)
 set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
@@ -329,7 +325,6 @@ target_link_libraries(personallama PRIVATE llama log android)
 
 namespace {
 
-// Strict Clang 18 C++17 dependent SFINAE guards for llama.cpp 2025/2026 C API
 template <typename T, typename = void> struct has_load_mode : std::false_type {};
 template <typename T> struct has_load_mode<T, std::void_t<decltype(std::declval<T&>().load_mode)>> : std::true_type {};
 
@@ -3570,12 +3565,10 @@ def main() -> None:
         print(f"Created: {rel_path}")
 
     print(f"\nDONE! Created all {len(FILES)} verified PersonaPocketA06 files in {root}")
-    print("\nNext steps to build & test your Galaxy A06 APK on GitHub:")
-    print("  git add .")
+    print("\nNow run:")
+    print("  git add -A")
     print('  git commit -m "PersonaPocket A06 verified minimal-RAM build"')
-    print("  git push -u origin main")
-    print("Then open: https://github.com/itsmusa33/PersonaPocketA06/actions")
+    print("  git push")
 
 if __name__ == "__main__":
     main()
-```

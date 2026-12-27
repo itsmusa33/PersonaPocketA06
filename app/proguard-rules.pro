@@ -1,0 +1,3 @@
+-keep class com.personapocket.engine.LlamaEngine { *; }
+-keep interface com.personapocket.engine.TokenStreamCallback { *; }
+-keep class * implements com.personapocket.engine.TokenStreamCallback { *; }

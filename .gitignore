@@ -1,0 +1,10 @@
+.gradle/
+.idea/
+local.properties
+build/
+app/build/
+app/.cxx/
+app/src/main/cpp/llama.cpp/
+*.apk
+*.gguf
+setup_repo.py
