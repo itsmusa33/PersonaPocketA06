@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ChatSessionEntity::class,
         ChatMessageEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -27,17 +27,21 @@ abstract class AppDatabase : RoomDatabase() {
             val results = mutableListOf<Pair<Long, Double>>()
             val db = openHelper.readableDatabase
             val sql = """
-                SELECT f.id, bm25(memory_facts_fts, 2.0, 1.0, 1.5) AS score
+                SELECT f.id
                 FROM memory_facts_fts
-                JOIN memory_facts f ON f.id = memory_facts_fts.rowid
+                JOIN memory_facts f ON f.id = memory_facts_fts.docid
                 WHERE memory_facts_fts MATCH ?
                   AND f.superseded_by_id IS NULL
                   AND (f.persona_id = ? OR (? = 1 AND f.persona_id IS NULL))
-                ORDER BY score ASC
+                ORDER BY f.is_pinned DESC, f.importance DESC, length(f.content) ASC
                 LIMIT ?
             """.trimIndent()
             db.query(sql, arrayOf(matchQuery, personaId, if (includeShared) 1 else 0, limit)).use { c ->
-                while (c.moveToNext()) results.add(c.getLong(0) to c.getDouble(1))
+                var rank = 0
+                while (c.moveToNext()) {
+                    results.add(c.getLong(0) to (-1.0 / (1.0 + rank * 0.15)))
+                    rank++
+                }
             }
             results
         }.getOrDefault(emptyList())
@@ -51,12 +55,12 @@ abstract class AppDatabase : RoomDatabase() {
             val sql = """
                 SELECT s.title, s.rolling_summary
                 FROM archive_sessions_fts
-                JOIN chat_sessions s ON s.rowid = archive_sessions_fts.rowid
+                JOIN chat_sessions s ON s.rowid = archive_sessions_fts.docid
                 WHERE archive_sessions_fts MATCH ?
                   AND s.persona_id = ?
                   AND s.id != ?
                   AND length(s.rolling_summary) > 10
-                ORDER BY bm25(archive_sessions_fts) ASC
+                ORDER BY s.updated_at DESC
                 LIMIT ?
             """.trimIndent()
             db.query(sql, arrayOf(matchQuery, personaId, currentSessionId, limit)).use { c ->
@@ -71,72 +75,70 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun get(context: Context): AppDatabase = INSTANCE ?: synchronized(this) {
             INSTANCE ?: Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, "personapocket_a06.db")
+                .fallbackToDestructiveMigration()
                 .addCallback(object : Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         super.onCreate(db)
-                        installFts5(db)
+                        installFts4Safely(db)
                         seedStarterPersonasSync(db)
                     }
                 })
                 .build().also { INSTANCE = it }
         }
 
-        private fun installFts5(db: SupportSQLiteDatabase) {
-            db.execSQL("""
-                CREATE VIRTUAL TABLE IF NOT EXISTS memory_facts_fts USING fts5(
-                    subject, content, entities_csv,
-                    content='memory_facts', content_rowid='id',
-                    tokenize='porter unicode61 remove_diacritics 2'
-                )
-            """.trimIndent())
-            db.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS trg_mf_ai AFTER INSERT ON memory_facts BEGIN
-                    INSERT INTO memory_facts_fts(rowid, subject, content, entities_csv)
-                    VALUES (new.id, new.subject, new.content, new.entities_csv);
-                END
-            """.trimIndent())
-            db.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS trg_mf_ad AFTER DELETE ON memory_facts BEGIN
-                    INSERT INTO memory_facts_fts(memory_facts_fts, rowid, subject, content, entities_csv)
-                    VALUES ('delete', old.id, old.subject, old.content, old.entities_csv);
-                END
-            """.trimIndent())
-            db.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS trg_mf_au AFTER UPDATE ON memory_facts BEGIN
-                    INSERT INTO memory_facts_fts(memory_facts_fts, rowid, subject, content, entities_csv)
-                    VALUES ('delete', old.id, old.subject, old.content, old.entities_csv);
-                    INSERT INTO memory_facts_fts(rowid, subject, content, entities_csv)
-                    VALUES (new.id, new.subject, new.content, new.entities_csv);
-                END
-            """.trimIndent())
+        private fun installFts4Safely(db: SupportSQLiteDatabase) {
+            // Android system SQLite ships FTS4 (not FTS5); guarded so DB creation can never fail
+            runCatching {
+                db.execSQL("""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memory_facts_fts USING fts4(
+                        subject, content, entities_csv,
+                        tokenize=porter
+                    )
+                """.trimIndent())
+                db.execSQL("""
+                    CREATE TRIGGER IF NOT EXISTS trg_mf_ai AFTER INSERT ON memory_facts BEGIN
+                        INSERT INTO memory_facts_fts(docid, subject, content, entities_csv)
+                        VALUES (new.id, new.subject, new.content, new.entities_csv);
+                    END
+                """.trimIndent())
+                db.execSQL("""
+                    CREATE TRIGGER IF NOT EXISTS trg_mf_ad AFTER DELETE ON memory_facts BEGIN
+                        DELETE FROM memory_facts_fts WHERE docid = old.id;
+                    END
+                """.trimIndent())
+                db.execSQL("""
+                    CREATE TRIGGER IF NOT EXISTS trg_mf_au AFTER UPDATE ON memory_facts BEGIN
+                        DELETE FROM memory_facts_fts WHERE docid = old.id;
+                        INSERT INTO memory_facts_fts(docid, subject, content, entities_csv)
+                        VALUES (new.id, new.subject, new.content, new.entities_csv);
+                    END
+                """.trimIndent())
 
-            db.execSQL("""
-                CREATE VIRTUAL TABLE IF NOT EXISTS archive_sessions_fts USING fts5(
-                    title, rolling_summary,
-                    content='chat_sessions', content_rowid='rowid',
-                    tokenize='porter unicode61 remove_diacritics 2'
-                )
-            """.trimIndent())
-            db.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS trg_cs_ai AFTER INSERT ON chat_sessions BEGIN
-                    INSERT INTO archive_sessions_fts(rowid, title, rolling_summary)
-                    VALUES (new.rowid, new.title, new.rolling_summary);
-                END
-            """.trimIndent())
-            db.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS trg_cs_ad AFTER DELETE ON chat_sessions BEGIN
-                    INSERT INTO archive_sessions_fts(archive_sessions_fts, rowid, title, rolling_summary)
-                    VALUES ('delete', old.rowid, old.title, old.rolling_summary);
-                END
-            """.trimIndent())
-            db.execSQL("""
-                CREATE TRIGGER IF NOT EXISTS trg_cs_au AFTER UPDATE ON chat_sessions BEGIN
-                    INSERT INTO archive_sessions_fts(archive_sessions_fts, rowid, title, rolling_summary)
-                    VALUES ('delete', old.rowid, old.title, old.rolling_summary);
-                    INSERT INTO archive_sessions_fts(rowid, title, rolling_summary)
-                    VALUES (new.rowid, new.title, new.rolling_summary);
-                END
-            """.trimIndent())
+                db.execSQL("""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS archive_sessions_fts USING fts4(
+                        title, rolling_summary,
+                        tokenize=porter
+                    )
+                """.trimIndent())
+                db.execSQL("""
+                    CREATE TRIGGER IF NOT EXISTS trg_cs_ai AFTER INSERT ON chat_sessions BEGIN
+                        INSERT INTO archive_sessions_fts(docid, title, rolling_summary)
+                        VALUES (new.rowid, new.title, new.rolling_summary);
+                    END
+                """.trimIndent())
+                db.execSQL("""
+                    CREATE TRIGGER IF NOT EXISTS trg_cs_ad AFTER DELETE ON chat_sessions BEGIN
+                        DELETE FROM archive_sessions_fts WHERE docid = old.rowid;
+                    END
+                """.trimIndent())
+                db.execSQL("""
+                    CREATE TRIGGER IF NOT EXISTS trg_cs_au AFTER UPDATE ON chat_sessions BEGIN
+                        DELETE FROM archive_sessions_fts WHERE docid = old.rowid;
+                        INSERT INTO archive_sessions_fts(docid, title, rolling_summary)
+                        VALUES (new.rowid, new.title, new.rolling_summary);
+                    END
+                """.trimIndent())
+            }
         }
 
         private fun seedStarterPersonasSync(db: SupportSQLiteDatabase) {

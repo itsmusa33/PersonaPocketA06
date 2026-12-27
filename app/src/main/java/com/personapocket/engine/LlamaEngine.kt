@@ -33,15 +33,26 @@ data class GenerationResult(
 
 class LlamaEngine(private val context: Context) : TokenCounter {
 
-    companion object {
-        init {
-            System.loadLibrary("personallama")
-        }
-    }
-
     private val mutex = Mutex()
+    @Volatile private var nativeLoaded = false
+    @Volatile private var nativeLoadError: String? = null
     @Volatile var loadedState: LoadedModelState? = null
         private set
+
+    private fun ensureNativeLoaded(): Result<Unit> {
+        if (nativeLoaded) return Result.success(Unit)
+        synchronized(this) {
+            if (nativeLoaded) return Result.success(Unit)
+            return try {
+                System.loadLibrary("personallama")
+                nativeLoaded = true
+                Result.success(Unit)
+            } catch (t: Throwable) {
+                nativeLoadError = t.message ?: t.javaClass.simpleName
+                Result.failure(RuntimeException("Native engine load failed: $nativeLoadError", t))
+            }
+        }
+    }
 
     private external fun nativeLoadModel(
         modelPath: String, loraPath: String?, loraScale: Float,
@@ -69,6 +80,9 @@ class LlamaEngine(private val context: Context) : TokenCounter {
         allowTightOverride: Boolean = false
     ): Result<LoadedModelState> = withContext(Dispatchers.IO) {
         mutex.withLock {
+            val libRes = ensureNativeLoaded()
+            if (libRes.isFailure) return@withLock Result.failure(libRes.exceptionOrNull()!!)
+
             if (loadedState != null) {
                 nativeUnloadModel()
                 loadedState = null
@@ -107,6 +121,7 @@ class LlamaEngine(private val context: Context) : TokenCounter {
     }
 
     suspend fun unloadModel() = withContext(Dispatchers.IO) {
+        if (!nativeLoaded) return@withContext
         mutex.withLock {
             nativeUnloadModel()
             loadedState = null
@@ -115,13 +130,16 @@ class LlamaEngine(private val context: Context) : TokenCounter {
     }
 
     suspend fun clearKvCache() = withContext(Dispatchers.IO) {
+        if (!nativeLoaded || loadedState == null) return@withContext
         mutex.withLock { nativeClearCache() }
     }
 
-    fun stopGeneration() = nativeStopGeneration()
+    fun stopGeneration() {
+        if (nativeLoaded) nativeStopGeneration()
+    }
 
     override suspend fun countTokens(text: String): Int = withContext(Dispatchers.IO) {
-        if (loadedState == null) return@withContext ceil(text.length / 3.5).toInt()
+        if (!nativeLoaded || loadedState == null) return@withContext ceil(text.length / 3.5).toInt()
         mutex.withLock {
             val exact = nativeCountTokens(text.toByteArray(Charsets.UTF_8))
             if (exact >= 0) exact else ceil(text.length / 3.5).toInt()
@@ -137,6 +155,7 @@ class LlamaEngine(private val context: Context) : TokenCounter {
         stopStrings: Array<String>,
         onToken: (String) -> Unit
     ): GenerationResult = withContext(Dispatchers.IO) {
+        if (!nativeLoaded || loadedState == null) return@withContext GenerationResult("", 0f, 0)
         mutex.withLock {
             var tokenCount = 0
             val startNs = System.nanoTime()

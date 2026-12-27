@@ -24,8 +24,8 @@ class TrigramHasherTest {
         val q = TrigramHasher.buildSafeFtsQuery("What's my \"coffee\" preference? (dark-roast) *OR* DROP;")
         assertFalse(q.contains(";"))
         assertFalse(q.contains("("))
-        assertTrue(q.contains("\"coffee\"*"))
-        assertTrue(q.contains("\"roast\"*"))
+        assertTrue(q.contains("coffee*"))
+        assertTrue(q.contains("roast*"))
     }
 
     @Test

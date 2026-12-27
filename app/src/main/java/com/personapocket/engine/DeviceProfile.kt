@@ -42,30 +42,43 @@ object DeviceProfileHelper {
     private const val MB = 1024L * 1024L
 
     fun inspect(context: Context): DeviceRamProfile {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val mi = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(mi)
+        runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            am.getMemoryInfo(mi)
+        }
+        val totalMem = if (mi.totalMem > 0) mi.totalMem else 4L * GB
+        val availMem = if (mi.availMem > 0) mi.availMem else 1500L * MB
 
-        val memInfo = Debug.MemoryInfo()
-        Debug.getMemoryInfo(memInfo)
-        val rssMb = memInfo.totalPss / 1024L
+        val rssMb = runCatching {
+            val memInfo = Debug.MemoryInfo()
+            Debug.getMemoryInfo(memInfo)
+            memInfo.totalPss / 1024L
+        }.getOrDefault(80L)
 
-        val batIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val tempC = (batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 300) ?: 300) / 10.0f
-        val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, 50) ?: 50
-        val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.coerceAtLeast(1) ?: 100
-        val pct = (level * 100) / scale
-        val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        var tempC = 32.0f
+        var pct = 60
+        var charging = false
+        runCatching {
+            val batIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            tempC = (batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 320) ?: 320) / 10.0f
+            val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, 60) ?: 60
+            val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.coerceAtLeast(1) ?: 100
+            pct = (level * 100) / scale
+            val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        }
 
-        val storageDir = context.getExternalFilesDir("models") ?: context.filesDir
-        val freeStorageMb = StatFs(storageDir.absolutePath).availableBytes / MB
+        val freeStorageMb = runCatching {
+            val storageDir = context.getExternalFilesDir("models") ?: context.filesDir
+            StatFs(storageDir.absolutePath).availableBytes / MB
+        }.getOrDefault(8192L)
 
-        val is6Gb = mi.totalMem > (4.5 * GB).toLong()
-        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            pm.currentThermalStatus
-        } else PowerManager.THERMAL_STATUS_NONE
+        val is6Gb = totalMem > (4.5 * GB).toLong()
+        val thermalStatus = runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) pm.currentThermalStatus else PowerManager.THERMAL_STATUS_NONE
+        }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
 
         val hardStop = tempC >= 42.0f || thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
         val throttled = hardStop || tempC >= 38.0f || thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
@@ -76,8 +89,8 @@ object DeviceProfileHelper {
         }
 
         return DeviceRamProfile(
-            totalRamMb = mi.totalMem / MB,
-            availRamMb = mi.availMem / MB,
+            totalRamMb = totalMem / MB,
+            availRamMb = availMem / MB,
             isLowMemory = mi.lowMemory,
             appRssMb = rssMb,
             batteryTempC = tempC,
@@ -106,9 +119,8 @@ object DeviceProfileHelper {
         }
     }
 
-    fun hasSafeStorageHeadroom(context: Context, fileSizeBytes: Long): Boolean {
+    fun hasSafeStorageHeadroom(context: Context, fileSizeBytes: Long): Boolean = runCatching {
         val dir = context.getExternalFilesDir("models") ?: context.filesDir
-        val freeBytes = StatFs(dir.absolutePath).availableBytes
-        return freeBytes - fileSizeBytes >= 2L * GB
-    }
+        StatFs(dir.absolutePath).availableBytes - fileSizeBytes >= 2L * GB
+    }.getOrDefault(true)
 }

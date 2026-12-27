@@ -64,7 +64,8 @@ object TrigramHasher {
     fun buildSafeFtsQuery(query: String): String {
         val tokens = extractEntities(query).take(8)
         if (tokens.isEmpty()) return ""
-        return tokens.joinToString(" OR ") { "\"$it\"*" }
+        // Standard FTS4 prefix query syntax (tokens are strictly [a-z0-9]+)
+        return tokens.joinToString(" OR ") { "$it*" }
     }
 
     private fun unpack(bytes: ByteArray): IntArray {

@@ -14,8 +14,8 @@ android {
         applicationId = "com.personapocket.a06"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0-a06"
+        versionCode = 2
+        versionName = "1.0.1-a06"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -24,7 +24,7 @@ android {
             cmake {
                 cppFlags += listOf("-std=c++17", "-O3", "-fexceptions")
                 arguments += listOf(
-                    "-DANDROID_STL=c++_shared",
+                    "-DANDROID_STL=c++_static",
                     "-DANDROID_PLATFORM=android-26",
                     "-DCMAKE_BUILD_TYPE=Release"
                 )

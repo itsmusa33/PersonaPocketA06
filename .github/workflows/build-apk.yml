@@ -46,12 +46,17 @@ jobs:
       - name: 7. Build arm64-v8a Debug APK (Helio G85 -march=armv8.2-a+dotprod+fp16)
         run: gradle assembleDebug --no-daemon --stacktrace
 
-      - name: 8. Native Binary Safety Gate (JNI exports & ZERO i8mm SIGILL ops)
+      - name: 8. Native Binary Safety Gate (JNI exports, NEEDED libs & ZERO i8mm ops)
         run: |
           NDK_BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           unzip -o app/build/outputs/apk/debug/app-debug.apk "lib/arm64-v8a/libpersonallama.so" -d /tmp/apk_check
           SO="/tmp/apk_check/lib/arm64-v8a/libpersonallama.so"
           test -f "$SO"
+          echo "Checking NEEDED shared libraries:"
+          "$NDK_BIN/llvm-readelf" -d "$SO" | grep NEEDED
+          if "$NDK_BIN/llvm-readelf" -d "$SO" | grep NEEDED | grep -q "libc++_shared"; then
+            echo "UNEXPECTED libc++_shared.so dependency!"; exit 1;
+          fi
           for fn in nativeLoadModel nativeUnloadModel nativeClearCache nativeStopGeneration nativeCountTokens nativeGenerate; do
             "$NDK_BIN/llvm-nm" -D "$SO" | grep -q "Java_com_personapocket_engine_LlamaEngine_${fn}" || {
               echo "MISSING JNI SYMBOL: $fn"; exit 1;
@@ -60,7 +65,7 @@ jobs:
           if "$NDK_BIN/llvm-objdump" -d "$SO" | grep -Eq '\b(smmla|ummla|usmmla)\b'; then
             echo "UNSAFE i8mm INSTRUCTION FOUND (would SIGILL on Helio G85)!"; exit 1;
           fi
-          echo "PASS: All JNI symbols verified & zero Helio G85 SIGILL instructions."
+          echo "PASS: All JNI symbols, static C++ runtime & zero SIGILL instructions verified."
 
       - name: 9. Upload HTML JUnit Test Report
         if: always()
