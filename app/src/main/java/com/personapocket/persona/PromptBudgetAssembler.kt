@@ -25,68 +25,61 @@ object PromptBudgetAssembler {
         nCtx: Int,
         pcrCorrectionNote: String? = null
     ): AssembledPrompt {
+        // Snappy output budgets for fast answers on Helio G85
         val maxOutputTokens = when {
-            nCtx <= 1024 -> 180
-            nCtx <= 1536 -> 224
-            nCtx <= 2048 -> 256
-            else -> 352
-        }
-        val tier2Cap = when {
-            nCtx <= 1024 -> 110
+            nCtx <= 1024 -> 140
             nCtx <= 1536 -> 160
-            nCtx <= 2048 -> 200
-            else -> 300
+            else -> 200
         }
-        val tier3Cap = if (nCtx <= 1536) 110 else 160
-        val summaryCap = if (nCtx <= 1536) 100 else 140
+        val tier2Cap = if (nCtx <= 1024) 90 else 140
+        val tier3Cap = 100
 
-        val tier0 = buildString {
+        // FROZEN System Prompt (100% identical across turns -> full llama.cpp KV-cache reuse!)
+        val frozenSystem = buildString {
             appendLine(persona.tier0IdentityAnchor.trim())
             appendLine(persona.constitutionalRules.trim())
+            appendLine("Reply naturally and concisely in 2-4 sentences unless asked for detail.")
             append(LmsStateEngine.formatBfiExpandedCue(persona))
         }
 
-        val tier1A = "[State: mood=${lms.currentMoodLabel}, meaning=${"%.1f".format(lms.mMeaning)}/10, strain=${"%.1f".format(lms.mStrain)}/10]"
-
-        val tier2Block = StringBuilder()
-        var t2Tokens = 0
-        for (fact in tier2Facts) {
-            val line = "- ${fact.content.trim()}\n"
-            val cost = engine.countTokens(line)
-            if (t2Tokens + cost > tier2Cap) break
-            tier2Block.append(line)
-            t2Tokens += cost
-        }
-
-        val tier3Block = StringBuilder()
-        var t3Tokens = 0
-        for ((title, summary) in tier3Snippets) {
-            val line = "- [$title]: ${summary.trim()}\n"
-            val cost = engine.countTokens(line)
-            if (t3Tokens + cost > tier3Cap) break
-            tier3Block.append(line)
-            t3Tokens += cost
-        }
-
-        val systemBlock = buildString {
-            append(tier0)
-            append("\n\n").append(tier1A)
-            if (tier2Block.isNotEmpty()) {
-                append("\n\nRemembered facts:\n").append(tier2Block.toString().trimEnd())
+        // Dynamic context (L/M/S state + Tier 2 facts) attached to the CURRENT turn ONLY
+        // so previous turns stay 100% cached in KV memory!
+        val dynamicNotes = buildString {
+            append("[Mood: ${lms.currentMoodLabel}]")
+            if (tier2Facts.isNotEmpty()) {
+                var used = 0
+                val factsStr = StringBuilder()
+                for (f in tier2Facts) {
+                    val item = " ${f.content.trim()}"
+                    val c = engine.countTokens(item)
+                    if (used + c > tier2Cap) break
+                    factsStr.append(item)
+                    used += c
+                }
+                if (factsStr.isNotEmpty()) append(" [Memory:${factsStr}]")
             }
-            if (tier3Block.isNotEmpty()) {
-                append("\n\nArchive recall:\n").append(tier3Block.toString().trimEnd())
+            if (tier3Snippets.isNotEmpty()) {
+                var used = 0
+                for ((title, summary) in tier3Snippets) {
+                    val item = " [$title: ${summary.take(160)}]"
+                    val c = engine.countTokens(item)
+                    if (used + c > tier3Cap) break
+                    append(item)
+                    used += c
+                }
             }
             if (session.rollingSummary.isNotBlank()) {
-                append("\n\nEarlier summary: ").append(session.rollingSummary.take(summaryCap * 4))
+                append(" [Earlier: ${session.rollingSummary.take(220)}]")
             }
             if (pcrCorrectionNote != null) {
-                append("\n\n[Correction]: ").append(pcrCorrectionNote)
+                append(" [Rule: $pcrCorrectionNote]")
             }
         }
 
+        val enrichedUserMsg = "$dynamicNotes\n$currentUserMessage"
+
         val hardPromptBudget = (nCtx - maxOutputTokens - 48).coerceAtLeast(256)
-        val baseCost = engine.countTokens(systemBlock) + engine.countTokens(currentUserMessage) + 36
+        val baseCost = engine.countTokens(frozenSystem) + engine.countTokens(enrichedUserMsg) + 36
         var remainingForHistory = (hardPromptBudget - baseCost).coerceAtLeast(0)
 
         val keptHistory = ArrayDeque<ChatMessageEntity>()
@@ -103,9 +96,9 @@ object PromptBudgetAssembler {
         val (formatted, stops) = formatForTemplate(
             family = model.chatTemplateFamily,
             disableThinking = model.disableThinking && model.architecture.contains("qwen3", ignoreCase = true),
-            systemText = systemBlock,
+            systemText = frozenSystem,
             history = keptHistory.toList(),
-            userText = currentUserMessage
+            userText = enrichedUserMsg
         )
         return AssembledPrompt(
             formattedPrompt = formatted,
@@ -119,7 +112,7 @@ object PromptBudgetAssembler {
         formatForTemplate(
             family = model.chatTemplateFamily,
             disableThinking = model.disableThinking && model.architecture.contains("qwen3", ignoreCase = true),
-            systemText = "You are a concise, literal structured data extractor. Follow the output format strictly.",
+            systemText = "Extract facts strictly in the requested format.",
             history = emptyList(),
             userText = instruction
         )

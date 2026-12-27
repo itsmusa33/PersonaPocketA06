@@ -62,13 +62,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _deviceProfile = MutableStateFlow(DeviceProfileHelper.inspect(app))
     val deviceProfile: StateFlow<DeviceRamProfile> = _deviceProfile
 
-    private val _selectedThreads = MutableStateFlow(2)
+    private val _selectedThreads = MutableStateFlow(4)
     val selectedThreads: StateFlow<Int> = _selectedThreads
 
     private val _selectedCtx = MutableStateFlow(_deviceProfile.value.defaultCtx)
     val selectedCtx: StateFlow<Int> = _selectedCtx
 
-    private val _ultraLowKv = MutableStateFlow(true)
+    private val _ultraLowKv = MutableStateFlow(false)
     val ultraLowKv: StateFlow<Boolean> = _ultraLowKv
 
     private val _streamingReply = MutableStateFlow("")
@@ -486,7 +486,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val turns = session.turnsSinceConsolidation + 1
             refreshProfile()
             val prof = _deviceProfile.value
-            val shouldEvaluate = (turns >= 2 || memoryEngine.looksWorthEvaluating(clean)) &&
+            val shouldEvaluate = (turns >= 5 && genResult.tokensPerSecond >= 3.0f) &&
                 !prof.isThermallyThrottled && (prof.isCharging || prof.batteryPct > 18)
 
             var totalSaved = fastSaved

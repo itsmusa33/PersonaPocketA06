@@ -102,30 +102,21 @@ std::atomic<bool> g_backend_initialized{false};
 void unload_locked() {
     g_cached_tokens.clear();
     g_cached_tokens.shrink_to_fit();
-    if (g_lora) {
-        llama_adapter_lora_free(g_lora);
-        g_lora = nullptr;
-    }
-    if (g_ctx) {
-        llama_free(g_ctx);
-        g_ctx = nullptr;
-    }
-    if (g_model) {
-        llama_model_free(g_model);
-        g_model = nullptr;
-    }
+    if (g_lora) { llama_adapter_lora_free(g_lora); g_lora = nullptr; }
+    if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
+    if (g_model) { llama_model_free(g_model); g_model = nullptr; }
     g_vocab = nullptr;
 }
 
 llama_context* try_init_context(
         llama_model* model, uint32_t nCtx, uint32_t nBatch, uint32_t nUbatch,
-        int32_t nThreads, ggml_type typeK, ggml_type typeV, bool flashAttn) {
+        int32_t nThreads, int32_t nThreadsBatch, ggml_type typeK, ggml_type typeV, bool flashAttn) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = nCtx;
     cp.n_batch = nBatch;
     cp.n_ubatch = nUbatch;
     cp.n_threads = nThreads;
-    cp.n_threads_batch = nThreads;
+    cp.n_threads_batch = nThreadsBatch; // Dedicated 6-thread prefill for fast time-to-first-token
     cp.type_k = typeK;
     cp.type_v = typeV;
     cp.embeddings = false;
@@ -173,7 +164,8 @@ extern "C" {
 JNIEXPORT jboolean JNICALL
 Java_com_personapocket_engine_LlamaEngine_nativeLoadModel(
         JNIEnv* env, jobject, jstring jModelPath, jstring jLoraPath,
-        jfloat loraScale, jint nCtx, jint nThreads, jint nBatch, jint nUbatch, jboolean ultraLowKv) {
+        jfloat loraScale, jint nCtx, jint nThreads, jint nThreadsBatch,
+        jint nBatch, jint nUbatch, jboolean ultraLowKv) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_backend_initialized.exchange(true)) {
         llama_backend_init();
@@ -197,39 +189,27 @@ Java_com_personapocket_engine_LlamaEngine_nativeLoadModel(
     mp.n_gpu_layers = 0;
     configure_mmap(mp);
 
-    LOGI("Loading GGUF (min-RAM): %s (ctx=%d, threads=%d, batch=%d/%d)",
-         modelPath.c_str(), nCtx, nThreads, nBatch, nUbatch);
     g_model = llama_model_load_from_file(modelPath.c_str(), mp);
-    if (!g_model) {
-        LOGE("llama_model_load_from_file failed");
-        return JNI_FALSE;
-    }
+    if (!g_model) return JNI_FALSE;
 
     g_vocab = llama_model_get_vocab(g_model);
-    if (!g_vocab) {
-        unload_locked();
-        return JNI_FALSE;
-    }
+    if (!g_vocab) { unload_locked(); return JNI_FALSE; }
 
     const uint32_t uCtx = static_cast<uint32_t>(nCtx);
     const uint32_t uBatch = static_cast<uint32_t>(nBatch);
     const uint32_t uUbatch = static_cast<uint32_t>(std::min(nBatch, nUbatch));
 
+    // Fast CPU default: Q8_0/Q8_0 (or F16 fallback); Q4_0 V only when ultraLowKv explicitly ON
     if (ultraLowKv == JNI_TRUE) {
-        g_ctx = try_init_context(g_model, uCtx, uBatch, uUbatch, nThreads, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, true);
+        g_ctx = try_init_context(g_model, uCtx, uBatch, uUbatch, nThreads, nThreadsBatch, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, true);
     }
     if (!g_ctx) {
-        g_ctx = try_init_context(g_model, uCtx, uBatch, uUbatch, nThreads, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true);
+        g_ctx = try_init_context(g_model, uCtx, uBatch, uUbatch, nThreads, nThreadsBatch, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true);
     }
     if (!g_ctx) {
-        LOGI("Falling back to F16 KV cache for model compatibility");
-        g_ctx = try_init_context(g_model, uCtx, uBatch, uUbatch, nThreads, GGML_TYPE_F16, GGML_TYPE_F16, false);
+        g_ctx = try_init_context(g_model, uCtx, uBatch, uUbatch, nThreads, nThreadsBatch, GGML_TYPE_F16, GGML_TYPE_F16, false);
     }
-    if (!g_ctx) {
-        LOGE("All llama_init_from_model strategies failed");
-        unload_locked();
-        return JNI_FALSE;
-    }
+    if (!g_ctx) { unload_locked(); return JNI_FALSE; }
 
     if (!loraPath.empty()) {
         g_lora = llama_adapter_lora_init(g_model, loraPath.c_str());
@@ -237,13 +217,11 @@ Java_com_personapocket_engine_LlamaEngine_nativeLoadModel(
             float scale = loraScale;
             llama_adapter_lora* arr[1] = { g_lora };
             if (llama_set_adapters_lora(g_ctx, arr, 1, &scale) != 0) {
-                LOGE("Failed to bind LoRA adapter");
                 llama_adapter_lora_free(g_lora);
                 g_lora = nullptr;
             }
         }
     }
-
     return JNI_TRUE;
 }
 
@@ -257,9 +235,7 @@ Java_com_personapocket_engine_LlamaEngine_nativeUnloadModel(JNIEnv*, jobject) {
 JNIEXPORT void JNICALL
 Java_com_personapocket_engine_LlamaEngine_nativeClearCache(JNIEnv*, jobject) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_ctx) {
-        llama_memory_clear(llama_get_memory(g_ctx), true);
-    }
+    if (g_ctx) llama_memory_clear(llama_get_memory(g_ctx), true);
     g_cached_tokens.clear();
     g_cached_tokens.shrink_to_fit();
 }
@@ -283,9 +259,7 @@ Java_com_personapocket_engine_LlamaEngine_nativeGenerate(
         jfloat temperature, jfloat topP, jfloat repeatPenalty,
         jobjectArray jStopStrings, jobject callbackObj) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_model || !g_ctx || !g_vocab) {
-        return to_jbyte_array(env, "", 0);
-    }
+    if (!g_model || !g_ctx || !g_vocab) return to_jbyte_array(env, "", 0);
     g_stop_requested.store(false);
 
     std::string prompt = from_jbyte_array(env, jPromptBytes);
@@ -296,10 +270,7 @@ Java_com_personapocket_engine_LlamaEngine_nativeGenerate(
         for (jsize i = 0; i < nStops; ++i) {
             auto js = static_cast<jstring>(env->GetObjectArrayElement(jStopStrings, i));
             const char* cs = env->GetStringUTFChars(js, nullptr);
-            if (cs) {
-                stops.emplace_back(cs);
-                env->ReleaseStringUTFChars(js, cs);
-            }
+            if (cs) { stops.emplace_back(cs); env->ReleaseStringUTFChars(js, cs); }
             env->DeleteLocalRef(js);
         }
     }
@@ -314,7 +285,6 @@ Java_com_personapocket_engine_LlamaEngine_nativeGenerate(
     std::vector<llama_token> promptTokens = tokenize_locked(prompt, true);
     int32_t nCtx = static_cast<int32_t>(llama_n_ctx(g_ctx));
     if (promptTokens.empty() || static_cast<int32_t>(promptTokens.size()) >= nCtx - 8) {
-        LOGE("Prompt empty or exceeds context (%zu / %d)", promptTokens.size(), nCtx);
         return to_jbyte_array(env, "", 0);
     }
 
@@ -323,9 +293,7 @@ Java_com_personapocket_engine_LlamaEngine_nativeGenerate(
     while (commonPrefix < minLen && g_cached_tokens[commonPrefix] == promptTokens[commonPrefix]) {
         ++commonPrefix;
     }
-    if (commonPrefix == promptTokens.size() && commonPrefix > 0) {
-        --commonPrefix;
-    }
+    if (commonPrefix == promptTokens.size() && commonPrefix > 0) --commonPrefix;
 
     llama_memory_t mem = llama_get_memory(g_ctx);
     if (commonPrefix == 0) {
@@ -348,7 +316,6 @@ Java_com_personapocket_engine_LlamaEngine_nativeGenerate(
             std::min(static_cast<size_t>(nBatch), promptTokens.size() - offset));
         llama_batch batch = llama_batch_get_one(promptTokens.data() + offset, chunk);
         if (llama_decode(g_ctx, batch) != 0) {
-            LOGE("Prefill llama_decode failed");
             llama_memory_clear(mem, true);
             g_cached_tokens.clear();
             return to_jbyte_array(env, "", 0);
@@ -358,7 +325,7 @@ Java_com_personapocket_engine_LlamaEngine_nativeGenerate(
 
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     llama_sampler* sampler = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(sampler, call_penalties(llama_sampler_init_penalties, g_vocab, 64, repeatPenalty, 0.0f, 0.0f));
+    llama_sampler_chain_add(sampler, call_penalties(llama_sampler_init_penalties, g_vocab, 48, repeatPenalty, 0.0f, 0.0f));
     if (temperature <= 0.05f) {
         llama_sampler_chain_add(sampler, llama_sampler_init_greedy());
     } else {
@@ -375,10 +342,8 @@ Java_com_personapocket_engine_LlamaEngine_nativeGenerate(
 
     for (int32_t step = 0; step < maxTokens && curPos < nCtx - 1; ++step) {
         if (g_stop_requested.load()) break;
-
         llama_token nextTok = llama_sampler_sample(sampler, g_ctx, -1);
         llama_sampler_accept(sampler, nextTok);
-
         if (llama_vocab_is_eog(g_vocab, nextTok)) break;
 
         std::string piece = piece_from_token(g_vocab, nextTok);
