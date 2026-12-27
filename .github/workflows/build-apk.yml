@@ -1,9 +1,12 @@
-name: Verify Tests & Build Safe Galaxy A06 APK
+name: Verify Tests & Publish Auto-Update APK
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   verify-and-build:
@@ -43,17 +46,18 @@ jobs:
       - name: 6. Run Automated JUnit Test Suite
         run: gradle testDebugUnitTest --no-daemon --stacktrace
 
-      - name: 7. Build arm64-v8a Debug APK (Helio G85 -march=armv8.2-a+dotprod+fp16)
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: 7. Build arm64-v8a Debug APK (auto-incremented versionCode)
+        run: |
+          VC=$((10 + ${{ github.run_number }}))
+          echo "APP_VC=$VC" >> $GITHUB_ENV
+          gradle assembleDebug -PappVersionCode=$VC --no-daemon --stacktrace
 
-      - name: 8. Native Binary Safety Gate (JNI exports, NEEDED libs & ZERO i8mm ops)
+      - name: 8. Native Binary Safety Gate (JNI exports, static C++ & ZERO i8mm ops)
         run: |
           NDK_BIN="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           unzip -o app/build/outputs/apk/debug/app-debug.apk "lib/arm64-v8a/libpersonallama.so" -d /tmp/apk_check
           SO="/tmp/apk_check/lib/arm64-v8a/libpersonallama.so"
           test -f "$SO"
-          echo "Checking NEEDED shared libraries:"
-          "$NDK_BIN/llvm-readelf" -d "$SO" | grep NEEDED
           if "$NDK_BIN/llvm-readelf" -d "$SO" | grep NEEDED | grep -q "libc++_shared"; then
             echo "UNEXPECTED libc++_shared.so dependency!"; exit 1;
           fi
@@ -63,21 +67,33 @@ jobs:
             }
           done
           if "$NDK_BIN/llvm-objdump" -d "$SO" | grep -Eq '\b(smmla|ummla|usmmla)\b'; then
-            echo "UNSAFE i8mm INSTRUCTION FOUND (would SIGILL on Helio G85)!"; exit 1;
+            echo "UNSAFE i8mm INSTRUCTION FOUND!"; exit 1;
           fi
-          echo "PASS: All JNI symbols, static C++ runtime & zero SIGILL instructions verified."
+          echo "PASS: Native safety gate green."
 
-      - name: 9. Upload HTML JUnit Test Report
+      - name: 9. Publish Direct In-App Update Release (latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk PersonaPocketA06.apk
+          cat << JSON > version.json
+          {
+            "versionCode": ${APP_VC},
+            "versionName": "1.0.${APP_VC}-a06",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/download/latest/PersonaPocketA06.apk"
+          }
+          JSON
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest PersonaPocketA06.apk version.json --clobber
+            gh release edit latest --title "PersonaPocket A06 (v1.0.${APP_VC}-a06)" --notes "Auto-verified build #${APP_VC}"
+          else
+            gh release create latest PersonaPocketA06.apk version.json --title "PersonaPocket A06 (v1.0.${APP_VC}-a06)" --notes "Auto-verified build #${APP_VC}"
+          fi
+
+      - name: 10. Upload Test Report & APK Artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: PersonaPocketA06-Test-Report
           path: app/build/reports/tests/testDebugUnitTest/
-          retention-days: 30
-
-      - name: 10. Upload Verified Safe APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: PersonaPocketA06-Verified-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30

@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.personapocket.BuildConfig
 import com.personapocket.data.db.ModelEntity
 import com.personapocket.engine.CompatibilityLevel
 import com.personapocket.engine.DeviceProfileHelper
@@ -28,6 +29,7 @@ fun ModelManagerScreen(vm: MainViewModel) {
     val ctx by vm.selectedCtx.collectAsState()
     val ultraLowKv by vm.ultraLowKv.collectAsState()
     val busy by vm.isBusyLoading.collectAsState()
+    val updateInfo by vm.availableUpdate.collectAsState()
 
     var importAsLora by remember { mutableStateOf(false) }
     var overrideModel by remember { mutableStateOf<ModelEntity?>(null) }
@@ -39,14 +41,26 @@ fun ModelManagerScreen(vm: MainViewModel) {
     Column(Modifier.fillMaxSize().padding(12.dp)) {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp)) {
-                Text("Galaxy A06 Minimal-RAM & Thermal Guard", fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Galaxy A06 Guard (v${BuildConfig.VERSION_NAME})", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { vm.checkForAppUpdate() }, enabled = !busy) {
+                        Icon(Icons.Default.SystemUpdate, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Check Update")
+                    }
+                }
+                if (updateInfo?.isNewer == true) {
+                    Button(
+                        onClick = { vm.installAvailableUpdate() },
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                    ) {
+                        Text("Install Update ${updateInfo!!.versionName} In-Place")
+                    }
+                }
                 Text(
                     "Free RAM: ${profile.availRamMb}/${profile.totalRamMb} MB · App: ${profile.appRssMb} MB · Bat: ${profile.batteryPct}% (${profile.thermalStatusLabel})",
                     style = MaterialTheme.typography.bodySmall
-                )
-                Text(
-                    "Best minimal-RAM picks: Qwen3.5-0.8B Q4_K_M (~580 MB) or Gemma-3-1B QAT Q4_0 (~720 MB). Auto-unloads 45s after leaving app.",
-                    style = MaterialTheme.typography.labelSmall
                 )
                 Spacer(Modifier.height(6.dp))
                 Row(
@@ -164,7 +178,7 @@ fun ModelManagerScreen(vm: MainViewModel) {
         AlertDialog(
             onDismissRequest = { overrideModel = null },
             title = { Text("RAM Safety Warning") },
-            text = { Text("${m.displayName} (${m.fileSizeBytes / (1024 * 1024)} MB) is too large for current free RAM (${profile.availRamMb} MB). Close other apps or pick a <=1.1 GB GGUF. Load anyway?") },
+            text = { Text("${m.displayName} (${m.fileSizeBytes / (1024 * 1024)} MB) is too large for current free RAM (${profile.availRamMb} MB). Load anyway?") },
             confirmButton = {
                 TextButton(onClick = { vm.loadModel(m, forceOverride = true); overrideModel = null }) { Text("Load Anyway") }
             },

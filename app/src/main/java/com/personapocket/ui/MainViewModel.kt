@@ -1,6 +1,7 @@
 package com.personapocket.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -26,6 +27,7 @@ data class UiBanner(val message: String, val isError: Boolean = false)
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val db = AppDatabase.get(app)
     private val dao = db.dao()
+    private val prefs = app.getSharedPreferences("personapocket_prefs", Context.MODE_PRIVATE)
     val engine = LlamaEngine(app)
     private val memoryEngine = MemoryEngine(db)
 
@@ -78,11 +80,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _isBusyLoading = MutableStateFlow(false)
     val isBusyLoading: StateFlow<Boolean> = _isBusyLoading
 
+    private val _statusHint = MutableStateFlow<String?>(null)
+    val statusHint: StateFlow<String?> = _statusHint
+
     private val _lastTokPerSec = MutableStateFlow(0f)
     val lastTokPerSec: StateFlow<Float> = _lastTokPerSec
 
     private val _forceArchiveSearch = MutableStateFlow(false)
     val forceArchiveSearch: StateFlow<Boolean> = _forceArchiveSearch
+
+    private val _availableUpdate = MutableStateFlow<UpdateInfo?>(null)
+    val availableUpdate: StateFlow<UpdateInfo?> = _availableUpdate
 
     private val _banner = MutableStateFlow<UiBanner?>(null)
     val banner: StateFlow<UiBanner?> = _banner
@@ -102,6 +110,36 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setCtx(c: Int) { _selectedCtx.value = c }
     fun toggleUltraLowKv() { _ultraLowKv.value = !_ultraLowKv.value }
     fun toggleArchiveSearch() { _forceArchiveSearch.value = !_forceArchiveSearch.value }
+
+    fun checkForAppUpdate() {
+        viewModelScope.launch {
+            _isBusyLoading.value = true
+            AppUpdater.checkForUpdate().onSuccess { info ->
+                if (info.isNewer) {
+                    _availableUpdate.value = info
+                    _banner.value = UiBanner("Update ready: ${info.versionName}")
+                } else {
+                    _availableUpdate.value = null
+                    _banner.value = UiBanner("Already on latest version (${info.versionName}).")
+                }
+            }.onFailure {
+                _banner.value = UiBanner("Update check failed: ${it.message}", isError = true)
+            }
+            _isBusyLoading.value = false
+        }
+    }
+
+    fun installAvailableUpdate() {
+        val info = _availableUpdate.value ?: return
+        viewModelScope.launch {
+            _isBusyLoading.value = true
+            _banner.value = UiBanner("Downloading ${info.versionName}...")
+            AppUpdater.downloadAndInstall(getApplication(), info.apkUrl).onFailure {
+                _banner.value = UiBanner("Update download failed: ${it.message}", isError = true)
+            }
+            _isBusyLoading.value = false
+        }
+    }
 
     fun onAppForegrounded() {
         backgroundUnloadJob?.cancel()
@@ -212,7 +250,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 if (fileSize > 0 && !DeviceProfileHelper.hasSafeStorageHeadroom(ctx, fileSize)) {
-                    _banner.value = UiBanner("Need at least 2 GB spare storage after import to protect eMMC health.", isError = true)
+                    _banner.value = UiBanner("Need at least 2 GB spare storage after import.", isError = true)
                     return@launch
                 }
 
@@ -234,22 +272,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     else -> "qwen2" to "CHATML"
                 }
 
-                dao.upsertModel(
-                    ModelEntity(
-                        id = UUID.randomUUID().toString(),
-                        displayName = displayName.removeSuffix(".gguf"),
-                        filePath = dest.absolutePath,
-                        fileSizeBytes = dest.length(),
-                        quantization = quant,
-                        paramBillions = params,
-                        architecture = arch,
-                        chatTemplateFamily = family,
-                        disableThinking = arch.contains("qwen3"),
-                        isLoraAdapter = isLora,
-                        recommendedCtx = _deviceProfile.value.defaultCtx,
-                        addedAt = System.currentTimeMillis()
-                    )
+                val newModel = ModelEntity(
+                    id = UUID.randomUUID().toString(),
+                    displayName = displayName.removeSuffix(".gguf"),
+                    filePath = dest.absolutePath,
+                    fileSizeBytes = dest.length(),
+                    quantization = quant,
+                    paramBillions = params,
+                    architecture = arch,
+                    chatTemplateFamily = family,
+                    disableThinking = arch.contains("qwen3"),
+                    isLoraAdapter = isLora,
+                    recommendedCtx = _deviceProfile.value.defaultCtx,
+                    addedAt = System.currentTimeMillis()
                 )
+                dao.upsertModel(newModel)
+                if (!isLora) prefs.edit().putString("last_model_id", newModel.id).apply()
                 _banner.value = UiBanner("Imported $displayName (${dest.length() / (1024 * 1024)} MB)")
             } catch (e: Exception) {
                 _banner.value = UiBanner("Import failed: ${e.message}", isError = true)
@@ -262,27 +300,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadModel(model: ModelEntity, lora: ModelEntity? = null, loraScale: Float = 1.0f, forceOverride: Boolean = false) {
         viewModelScope.launch {
-            _isBusyLoading.value = true
-            val res = engine.loadModel(
-                modelId = model.id,
-                modelPath = model.filePath,
-                loraId = lora?.id,
-                loraPath = lora?.filePath,
-                loraScale = loraScale,
-                requestedCtx = _selectedCtx.value,
-                requestedThreads = _selectedThreads.value,
-                ultraLowKv = _ultraLowKv.value,
-                allowTightOverride = forceOverride
-            )
-            res.onSuccess {
-                _loadedModelState.value = it
-                _banner.value = UiBanner("Loaded ${model.displayName} (${it.nCtx} ctx, ${it.nThreads}T)")
-            }.onFailure {
-                _banner.value = UiBanner(it.message ?: "Model load failed", isError = true)
-            }
-            _isBusyLoading.value = false
-            refreshProfile()
+            loadModelSync(model, lora, loraScale, forceOverride)
         }
+    }
+
+    private suspend fun loadModelSync(
+        model: ModelEntity, lora: ModelEntity? = null, loraScale: Float = 1.0f, forceOverride: Boolean = false
+    ): Boolean {
+        _isBusyLoading.value = true
+        val res = engine.loadModel(
+            modelId = model.id,
+            modelPath = model.filePath,
+            loraId = lora?.id,
+            loraPath = lora?.filePath,
+            loraScale = loraScale,
+            requestedCtx = _selectedCtx.value,
+            requestedThreads = _selectedThreads.value,
+            ultraLowKv = _ultraLowKv.value,
+            allowTightOverride = forceOverride
+        )
+        var ok = false
+        res.onSuccess {
+            _loadedModelState.value = it
+            prefs.edit().putString("last_model_id", model.id).apply()
+            _banner.value = UiBanner("Loaded ${model.displayName} (${it.nCtx} ctx, ${it.nThreads}T)")
+            ok = true
+        }.onFailure {
+            _banner.value = UiBanner(it.message ?: "Model load failed", isError = true)
+        }
+        _isBusyLoading.value = false
+        refreshProfile()
+        return ok
     }
 
     fun unloadCurrentModel() {
@@ -321,12 +369,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             val persona = activePersona.value ?: return@launch
-            val loaded = _loadedModelState.value
-            val model = loaded?.let { dao.getModelById(it.modelId) }
-            if (loaded == null || model == null) {
-                _banner.value = UiBanner("Load a local GGUF model in the Models tab first.", isError = true)
-                return@launch
+
+            // Auto-reload last model if background auto-unload freed RAM earlier!
+            if (_loadedModelState.value == null) {
+                val candidate = persona.boundModelId?.let { dao.getModelById(it) }
+                    ?: prefs.getString("last_model_id", null)?.let { dao.getModelById(it) }
+                    ?: dao.getFirstBaseModel()
+                if (candidate == null) {
+                    _banner.value = UiBanner("Import a .gguf model in the Models tab first.", isError = true)
+                    return@launch
+                }
+                _statusHint.value = "Reloading ${candidate.displayName}..."
+                val lora = persona.boundLoraId?.let { dao.getModelById(it) }
+                val loadedOk = loadModelSync(candidate, lora, persona.loraScale)
+                _statusHint.value = null
+                if (!loadedOk) return@launch
             }
+
+            val loaded = _loadedModelState.value ?: return@launch
+            val model = dao.getModelById(loaded.modelId) ?: return@launch
 
             _isGenerating.value = true
             _streamingReply.value = ""
@@ -353,7 +414,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
 
-            memoryEngine.extractFastRuleFacts(clean, persona)
+            val fastSaved = memoryEngine.extractFastRuleFacts(clean, persona)
             val prevLms = dao.getLmsState(persona.id) ?: PersonaLmsStateEntity(persona.id, lastUpdatedAt = now)
             val nextLms = LmsStateEngine.updateAfterTurn(prevLms, clean, now)
             dao.upsertLmsState(nextLms)
@@ -421,15 +482,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
             _streamingReply.value = ""
 
+            // Autonomous self-deciding memory gate: runs every 2 turns OR immediately on personal disclosures
             val turns = session.turnsSinceConsolidation + 1
             refreshProfile()
             val prof = _deviceProfile.value
-            if (turns >= 6 && !prof.isThermallyThrottled && (prof.isCharging || prof.batteryPct > 25)) {
-                val recent = dao.getRecentMessagesDesc(session.id, 8).reversed()
-                val updatedSummary = memoryEngine.consolidateSessionWithLlm(engine, model, persona, session, recent)
-                dao.upsertSession(session.copy(rollingSummary = updatedSummary, turnsSinceConsolidation = 0, updatedAt = System.currentTimeMillis()))
+            val shouldEvaluate = (turns >= 2 || memoryEngine.looksWorthEvaluating(clean)) &&
+                !prof.isThermallyThrottled && (prof.isCharging || prof.batteryPct > 18)
+
+            var totalSaved = fastSaved
+            if (shouldEvaluate) {
+                _statusHint.value = "Auto-checking memory..."
+                val recent = dao.getRecentMessagesDesc(session.id, 6).reversed()
+                val outcome = memoryEngine.autoDecideAndConsolidateMemory(engine, model, persona, session, recent)
+                totalSaved += outcome.factsSavedCount
+                dao.upsertSession(session.copy(rollingSummary = outcome.newSummary, turnsSinceConsolidation = 0, updatedAt = System.currentTimeMillis()))
+                _statusHint.value = null
             } else {
                 dao.upsertSession(session.copy(turnsSinceConsolidation = turns, updatedAt = System.currentTimeMillis()))
+            }
+
+            if (totalSaved > 0) {
+                _banner.value = UiBanner("Auto-remembered $totalSaved fact${if (totalSaved > 1) "s" else ""}.")
             }
             _isGenerating.value = false
             refreshProfile()

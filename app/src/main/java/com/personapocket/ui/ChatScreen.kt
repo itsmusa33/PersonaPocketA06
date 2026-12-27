@@ -6,6 +6,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddComment
@@ -16,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.personapocket.data.db.ChatMessageEntity
 
@@ -26,6 +29,7 @@ fun ChatScreen(vm: MainViewModel) {
     val messages by vm.messages.collectAsState()
     val streaming by vm.streamingReply.collectAsState()
     val isGenerating by vm.isGenerating.collectAsState()
+    val statusHint by vm.statusHint.collectAsState()
     val loaded by vm.loadedModelState.collectAsState()
     val profile by vm.deviceProfile.collectAsState()
     val tokSec by vm.lastTokPerSec.collectAsState()
@@ -34,12 +38,21 @@ fun ChatScreen(vm: MainViewModel) {
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
+    fun submitCurrent() {
+        val text = input.trim()
+        if (text.isNotEmpty() && !isGenerating) {
+            input = ""
+            vm.sendMessage(text)
+        }
+    }
+
     LaunchedEffect(messages.size, streaming.length) {
         val total = messages.size + if (streaming.isNotEmpty()) 1 else 0
         if (total > 0) listState.animateScrollToItem(total - 1)
     }
 
-    Column(Modifier.fillMaxSize()) {
+    // imePadding ensures input bar & Send button always float cleanly ABOVE Samsung keyboard
+    Column(Modifier.fillMaxSize().imePadding()) {
         Surface(tonalElevation = 3.dp) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -59,7 +72,7 @@ fun ChatScreen(vm: MainViewModel) {
                 ) {
                     AssistChip(
                         onClick = {},
-                        label = { Text(if (loaded != null) "${"%.1f".format(tokSec)} tok/s · RSS ${profile.appRssMb}MB" else "No GGUF Loaded") }
+                        label = { Text(if (loaded != null) "${"%.1f".format(tokSec)} tok/s · RSS ${profile.appRssMb}MB" else "Auto-load ready") }
                     )
                     lms?.let {
                         AssistChip(
@@ -67,6 +80,9 @@ fun ChatScreen(vm: MainViewModel) {
                             label = { Text("${it.currentMoodLabel} · M:${"%.1f".format(it.mMeaning)} S:${"%.1f".format(it.mStrain)}") }
                         )
                     }
+                }
+                statusHint?.let {
+                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
             }
         }
@@ -107,7 +123,9 @@ fun ChatScreen(vm: MainViewModel) {
                         onValueChange = { input = it },
                         placeholder = { Text("Message ${persona?.name ?: "persona"} offline...") },
                         modifier = Modifier.weight(1f),
-                        maxLines = 4
+                        maxLines = 4,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { submitCurrent() })
                     )
                     Spacer(Modifier.width(6.dp))
                     if (isGenerating) {
@@ -116,12 +134,8 @@ fun ChatScreen(vm: MainViewModel) {
                         }
                     } else {
                         FilledIconButton(
-                            onClick = {
-                                val text = input
-                                input = ""
-                                vm.sendMessage(text)
-                            },
-                            enabled = input.isNotBlank() && loaded != null
+                            onClick = { submitCurrent() },
+                            enabled = input.isNotBlank()
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send")
                         }

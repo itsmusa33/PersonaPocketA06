@@ -11,7 +11,12 @@ interface PersonaDao {
     @Query("SELECT * FROM model_registry WHERE id = :id")
     suspend fun getModelById(id: String): ModelEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Query("SELECT * FROM model_registry WHERE is_lora_adapter = 0 ORDER BY added_at DESC LIMIT 1")
+    suspend fun getFirstBaseModel(): ModelEntity?
+
+    // CRITICAL: @Upsert uses SQLite ON CONFLICT DO UPDATE (never DELETE+INSERT),
+    // preventing ON DELETE CASCADE from wiping chat_messages!
+    @Upsert
     suspend fun upsertModel(model: ModelEntity)
 
     @Delete
@@ -23,7 +28,7 @@ interface PersonaDao {
     @Query("SELECT * FROM personas WHERE id = :id")
     suspend fun getPersonaById(id: String): PersonaEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertPersona(persona: PersonaEntity)
 
     @Delete
@@ -35,13 +40,13 @@ interface PersonaDao {
     @Query("SELECT * FROM persona_lms_state WHERE persona_id = :personaId")
     suspend fun getLmsState(personaId: String): PersonaLmsStateEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertLmsState(state: PersonaLmsStateEntity)
 
     @Query("SELECT * FROM chat_sessions WHERE persona_id = :personaId AND is_archived = 0 ORDER BY updated_at DESC LIMIT 1")
     suspend fun getActiveSession(personaId: String): ChatSessionEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertSession(session: ChatSessionEntity)
 
     @Query("SELECT * FROM chat_messages WHERE session_id = :sessionId ORDER BY id ASC")

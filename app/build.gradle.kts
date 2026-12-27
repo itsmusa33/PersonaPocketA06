@@ -5,21 +5,32 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+val ciVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 3
+
 android {
     namespace = "com.personapocket"
     compileSdk = 35
     ndkVersion = "27.2.12479018"
 
+    signingConfigs {
+        if (file("a06-dev.jks").exists()) {
+            create("devFixed") {
+                storeFile = file("a06-dev.jks")
+                storePassword = "personapocket"
+                keyAlias = "a06dev"
+                keyPassword = "personapocket"
+            }
+        }
+    }
+
     defaultConfig {
         applicationId = "com.personapocket.a06"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1-a06"
+        versionCode = ciVersionCode
+        versionName = "1.0.$ciVersionCode-a06"
 
-        ndk {
-            abiFilters += "arm64-v8a"
-        }
+        ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++17", "-O3", "-fexceptions")
@@ -35,19 +46,15 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         debug {
             isJniDebuggable = false
+            signingConfigs.findByName("devFixed")?.let { signingConfig = it }
         }
     }
 
-    testOptions {
-        unitTests.isReturnDefaultValues = true
-    }
+    testOptions { unitTests.isReturnDefaultValues = true }
 
     externalNativeBuild {
         cmake {
@@ -60,16 +67,13 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
+    kotlinOptions { jvmTarget = "17" }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     packaging {
-        jniLibs {
-            useLegacyPackaging = true
-        }
+        jniLibs { useLegacyPackaging = true }
     }
 }
 
@@ -84,7 +88,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     val roomVersion = "2.6.1"
